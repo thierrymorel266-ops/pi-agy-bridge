@@ -205,4 +205,44 @@ describe("CLI NDJSON stream parser & agy usage parser", () => {
     assert.equal(callsOk[1]?.method, "session/set_model");
     assert.equal(callsOk[1]?.params.modelId, "gemini-4-hydrogen-high");
   });
+
+  it("extracts tool_info.parameters/output, ignores user_input, and surfaces headless denied_actions", () => {
+    const state = createCliParserState();
+    assert.deepEqual(
+      parseCliNdjsonLine('{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input","text":"secret"}}', state, 1),
+      [],
+    );
+
+    const startEvs = parseCliNdjsonLine(
+      '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"package.json"}}}}',
+      state,
+      2,
+    );
+    assert.equal(startEvs[0]?.kind, "tool_start");
+    if (startEvs[0]?.kind === "tool_start") {
+      assert.deepEqual(startEvs[0].args, { Path: "package.json" });
+    }
+
+    const doneEvs = parseCliNdjsonLine(
+      '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"package.json"},"output":"68 lines"}}}',
+      state,
+      3,
+    );
+    assert.equal(doneEvs[0]?.kind, "tool_end");
+    if (doneEvs[0]?.kind === "tool_end") {
+      assert.deepEqual(doneEvs[0].args, { Path: "package.json" });
+      assert.equal(doneEvs[0].output, "68 lines");
+    }
+
+    const deniedEvs = parseCliNdjsonLine(
+      '{"event":"result","result":{"conversation_id":"c-denied","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}',
+      state,
+      4,
+    );
+    assert.equal(deniedEvs[0]?.kind, "result");
+    if (deniedEvs[0]?.kind === "result") {
+      assert.equal(deniedEvs[0].ok, false);
+      assert.match(deniedEvs[0].error ?? "", /read_file/);
+    }
+  });
 });

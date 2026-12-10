@@ -108,6 +108,10 @@ export function parseCliNdjsonLine(line: string, state: CliStreamParserState, se
     const stepType = (pickStr(step, ["step_type", "stepType", "type"]) ?? "").toLowerCase();
     const model = pickStr(step, ["model", "model_name", "modelName"]);
 
+    if (stepType === "user_input") {
+      return [];
+    }
+
     if (stepType === "thinking" || stepType === "thought" || stepType === "reasoning") {
       const { text, isFragment } = extractStepText(step);
       if (!text) return [];
@@ -121,13 +125,33 @@ export function parseCliNdjsonLine(line: string, state: CliStreamParserState, se
     if (stepType === "tool" || stepType === "tool_call" || stepType === "tool_use" || step.tool_name || step.toolName) {
       const callId = pickStr(step, ["call_id", "callId", "toolCallId", "id"]) ?? `cli-tc-${stepKey}`;
       const prev = state.openTools.get(callId);
-      const name = pickStr(step, ["tool_name", "toolName", "name", "tool"]) ?? prev?.name ?? "tool";
-      const args = step.args ?? step.arguments ?? step.input ?? step.rawInput ?? prev?.args ?? {};
+      const toolInfo = asRecord(step.tool_info) ?? asRecord(step.toolInfo);
+      const name =
+        pickStr(step, ["tool_name", "toolName", "name", "tool"]) ??
+        (toolInfo ? pickStr(toolInfo, ["name", "tool_name", "toolName"]) : undefined) ??
+        prev?.name ??
+        "tool";
+      const args =
+        step.args ??
+        step.arguments ??
+        step.input ??
+        step.rawInput ??
+        toolInfo?.parameters ??
+        toolInfo?.args ??
+        toolInfo?.input ??
+        prev?.args ??
+        {};
       const rawState = (pickStr(step, ["state", "status"]) ?? "").toUpperCase();
       const isDone = rawState === "DONE" || rawState === "COMPLETED" || rawState === "SUCCESS";
       const isErr = rawState === "ERROR" || rawState === "FAILED" || rawState === "CANCELED" || rawState === "CANCELLED";
-      const output = pickStr(step, ["output", "result", "text", "content"]);
-      const error = isErr ? pickStr(step, ["error", "errorMessage", "error_message"]) ?? (output || "tool execution failed") : undefined;
+      const output =
+        pickStr(step, ["output", "result", "text", "content"]) ??
+        (toolInfo ? pickStr(toolInfo, ["output", "result", "text", "content"]) : undefined);
+      const error = isErr
+        ? pickStr(step, ["error", "errorMessage", "error_message"]) ??
+          (toolInfo ? pickStr(toolInfo, ["error", "errorMessage", "error_message"]) : undefined) ??
+          (output || "tool execution failed")
+        : undefined;
 
       if (!isDone && !isErr) {
         const first = !prev?.started;
@@ -184,8 +208,29 @@ export function parseCliNdjsonLine(line: string, state: CliStreamParserState, se
     const convId = pickStr(inner, ["conversation_id", "conversationId"]) ?? state.conversationId;
     const status = pickStr(inner, ["status"]);
     const response = pickStr(inner, ["response", "text", "content"]) ?? state.accumulatedText;
-    const error = pickStr(inner, ["error", "error_message", "errorMessage"]);
-    const ok = status === undefined ? !error : status.toUpperCase() !== "ERROR";
+    const rawDenied = Array.isArray(inner.denied_actions)
+      ? inner.denied_actions
+      : Array.isArray(inner.deniedActions)
+        ? inner.deniedActions
+        : [];
+    const deniedLabels = rawDenied
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        const rec = asRecord(item);
+        return (
+          (typeof rec?.action === "string" && rec.action.trim()) ||
+          (typeof rec?.display_name === "string" && rec.display_name.trim()) ||
+          (typeof rec?.displayName === "string" && rec.displayName.trim()) ||
+          ""
+        );
+      })
+      .filter(Boolean);
+    let error = pickStr(inner, ["error", "error_message", "errorMessage"]);
+    let ok = status === undefined ? !error : status.toUpperCase() !== "ERROR";
+    if (deniedLabels.length > 0 && response.trim() === "" && !error) {
+      ok = false;
+      error = `Antigravity headless mode denied tool permission (${deniedLabels.join(", ")}). Switch permissionMode to "auto" or "skip" (or configure addDirs) in /agy-console.`;
+    }
     const usage = parseRawUsage(inner.usage);
     return [
       {
@@ -339,9 +384,15 @@ export async function runAgyCli(opts: CliRunOptions): Promise<{
 
   const res = finalResult as Extract<AgyEvent, { kind: "result" }> | null;
   if (res) {
-    const errText = res.error ?? (exitCode !== 0 && !res.ok ? stderr.trim() : undefined);
+    const stderrTrim = stderr.trim();
+    const noOutputDenied = res.ok && res.response.trim() === "" && /jetski:\s*no output produced/i.test(stderrTrim);
+    const ok = !noOutputDenied && res.ok && (exitCode === 0 || res.response.trim() !== "");
+    const errText =
+      res.error ??
+      (noOutputDenied ? stderrTrim : undefined) ??
+      (!ok && stderrTrim ? stderrTrim : undefined);
     return {
-      ok: res.ok && (exitCode === 0 || res.response.trim() !== ""),
+      ok,
       conversationId: res.conversationId ?? parserState.conversationId,
       response: res.response || parserState.accumulatedText,
       ...(errText ? { error: errText, effortRefused: looksLikeEffortRefusal(errText) } : {}),
