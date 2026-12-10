@@ -294,8 +294,9 @@ export async function runAgyCli(opts: CliRunOptions): Promise<{
     seq += 1;
     const events = parseCliNdjsonLine(trimmed, parserState, seq);
     if (events.length === 0 && !trimmed.startsWith("{")) {
-      parserState.accumulatedText += (parserState.accumulatedText ? "\n" : "") + trimmed;
-      opts.onEvent({ kind: "text_delta", delta: (parserState.accumulatedText ? "\n" : "") + trimmed });
+      const prefix = parserState.accumulatedText ? "\n" : "";
+      parserState.accumulatedText += prefix + trimmed;
+      opts.onEvent({ kind: "text_delta", delta: prefix + trimmed });
       return;
     }
     for (const ev of events) {

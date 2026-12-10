@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.1] - 2026-12-10
+
+- Fix ACP model selection when `agy acp` fails to advertise available models on startup (attempt `session/set_model` even before `availableModels` populates, fall back across base model / config options, and throw explicitly if no model could be selected so pre-stream fallback to `agy -p` activates cleanly).
+- Close failed/aborted pre-stream ACP sessions before falling back, and avoid persisting `conversationId` in `sessions.json` when a turn ends with an error.
+- Fix a leading newline emitted on the first plain-text fallback line in the CLI stream parser.
+
 ## [0.1.0] - 2026-12-10
 
 - Initial public release of `pi-agy-bridge`.

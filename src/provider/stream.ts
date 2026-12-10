@@ -478,6 +478,8 @@ async function executeAgyTurn(params: {
     );
 
     if (!useCliOnly) {
+      let acquiredProc: ReturnType<typeof deps.acpPool.acquire> | undefined;
+      let openedSessionId: string | undefined;
       try {
         const mcpSrv = bridgeActive ? deps.mcpBridge?.acpMcpServer(turn.sessionKey) : null;
         const proc = deps.acpPool.acquire({
@@ -489,6 +491,7 @@ async function executeAgyTurn(params: {
           agent: cfg.agent,
           addDirs,
         });
+        acquiredProc = proc;
         const opened = await proc.openSession({
           requestedSessionId: plan.conversationId,
           cwd,
@@ -496,6 +499,7 @@ async function executeAgyTurn(params: {
           mcpServers: mcpSrv ? [mcpSrv] : [],
           signal: turn.abortController.signal,
         });
+        openedSessionId = opened.sessionId;
         syncTailer(opened.sessionId);
 
         if (cfg.askQuestionBridge) {
@@ -537,6 +541,9 @@ async function executeAgyTurn(params: {
           usage: finalEv.usage,
         };
       } catch (err) {
+        if (openedSessionId && acquiredProc && !streamStarted) {
+          void acquiredProc.closeSession(openedSessionId);
+        }
         if (turn.abortController.signal.aborted || streamStarted) {
           throw err;
         }
@@ -601,7 +608,7 @@ async function executeAgyTurn(params: {
       mergedUsage.output_tokens = tailUsage.output_tokens;
     }
 
-    if (outcome.conversationId) {
+    if (outcome.ok && outcome.conversationId) {
       deps.sessions.set(turn.sessionKey, {
         conversationId: outcome.conversationId,
         lastLeafId: currentLeaf,

@@ -599,7 +599,9 @@ export class AcpProcess extends EventEmitter {
 
     if (modelChanged || (effort !== "" && prev?.effort !== effort)) {
       const atomicId = effort !== "" && !model.endsWith(`-${effort}`) ? `${model}-${effort}` : model;
-      if (this.sessionModels.get(sessionId)?.has(atomicId)) {
+      const advertised = this.sessionModels.get(sessionId);
+      const hasAdvertised = advertised !== undefined && advertised.size > 0;
+      if (!hasAdvertised || advertised.has(atomicId)) {
         appliedAtomically = await this.request("session/set_model", { sessionId, modelId: atomicId }, 15_000, signal)
           .then(() => true)
           .catch(() => false);
@@ -607,11 +609,31 @@ export class AcpProcess extends EventEmitter {
           appliedModel = model;
         }
       }
-      if (!appliedAtomically && modelChanged) {
+      if (!appliedAtomically && model !== "" && atomicId !== model && (!hasAdvertised || advertised.has(model))) {
+        const ok = await this.request("session/set_model", { sessionId, modelId: model }, 15_000, signal)
+          .then(() => true)
+          .catch(() => false);
+        if (ok) appliedModel = model;
+      }
+      if (!appliedAtomically && modelChanged && appliedModel !== model) {
         const ok = await this.request("session/set_config_option", { sessionId, configId: "model", value: model }, 15_000, signal)
           .then(() => true)
           .catch(() => false);
         if (ok) appliedModel = model;
+      }
+    }
+
+    if (modelChanged && appliedModel !== model) {
+      const current = this.sessionCurrentModels.get(sessionId);
+      const atomicId = effort !== "" && !model.endsWith(`-${effort}`) ? `${model}-${effort}` : model;
+      if (current === atomicId || (effort === "" && current === model)) {
+        appliedModel = model;
+        if (current === atomicId && effort !== "") appliedAtomically = true;
+      } else {
+        const advertisedCount = this.sessionModels.get(sessionId)?.size ?? 0;
+        throw new Error(
+          `ACP failed to select model "${model}"${effort ? ` (effort=${effort})` : ""} (advertisedModels=${advertisedCount})`,
+        );
       }
     }
 

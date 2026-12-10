@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Single-account Google Antigravity (agy CLI / ACP) bridge for Pi Coding Agent — Shift+Tab thinking, Orchestrator console & live view, opt-in reverse MCP bridge, conservative conflict-safe defaults, and optional pi-fold-kit integration.",
   "type": "module",
   "license": "MIT",

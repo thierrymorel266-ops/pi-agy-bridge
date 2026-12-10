@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { AcpProcess } from "../src/runtime/acp-client.ts";
 import {
   acpPromptResultToEvent,
   acpUpdateToEvents,
@@ -151,5 +152,57 @@ describe("CLI NDJSON stream parser & agy usage parser", () => {
     assert.equal(buckets[2]?.family, "Claude and GPT models");
     assert.equal(buckets[2]?.remainingPercent, 100);
     assert.equal(buckets[2]?.resetAt, undefined);
+  });
+
+  it("throws when ACP cannot select a model and still attempts set_model when advertisedModels is empty", async () => {
+    const procFail = new AcpProcess({ bin: "agy", cwd: "/tmp", permissionMode: "accept-edits" });
+    const callsFail: Array<{ method: string; params: Record<string, unknown> }> = [];
+    (procFail as unknown as { request: (m: string, p: Record<string, unknown>) => Promise<Record<string, unknown>> }).request = async (
+      method,
+      params,
+    ) => {
+      callsFail.push({ method, params });
+      if (method === "session/set_mode") return {};
+      throw new Error("rpc failed");
+    };
+
+    await assert.rejects(
+      () =>
+        procFail.applySessionConfig("sid-1", {
+          mode: "accept-edits",
+          model: "gemini-4-hydrogen",
+          effort: "high",
+        }),
+      /ACP failed to select model/,
+    );
+    assert.ok(
+      callsFail.some((c) => c.method === "session/set_model" && c.params.modelId === "gemini-4-hydrogen-high"),
+      "expected session/set_model attempt with atomicId even when sessionModels is empty",
+    );
+    assert.ok(
+      callsFail.some((c) => c.method === "session/set_model" && c.params.modelId === "gemini-4-hydrogen"),
+      "expected fallback session/set_model attempt with base model",
+    );
+    assert.ok(
+      callsFail.some((c) => c.method === "session/set_config_option" && c.params.configId === "model"),
+      "expected fallback session/set_config_option attempt",
+    );
+
+    const procOk = new AcpProcess({ bin: "agy", cwd: "/tmp", permissionMode: "accept-edits" });
+    const callsOk: Array<{ method: string; params: Record<string, unknown> }> = [];
+    (procOk as unknown as { request: (m: string, p: Record<string, unknown>) => Promise<Record<string, unknown>> }).request = async (
+      method,
+      params,
+    ) => {
+      callsOk.push({ method, params });
+      return {};
+    };
+    await procOk.applySessionConfig("sid-2", {
+      mode: "accept-edits",
+      model: "gemini-4-hydrogen",
+      effort: "high",
+    });
+    assert.equal(callsOk[1]?.method, "session/set_model");
+    assert.equal(callsOk[1]?.params.modelId, "gemini-4-hydrogen-high");
   });
 });
