@@ -38,17 +38,17 @@ Single-account Google Antigravity (`agy` CLI / ACP) bridge extension package for
 
 ## 安装 / Installation
 
-> 以下命令不会静默修改你的其它配置；如需永久安装请运行 `pi install`，或先用 `pi -e` 试用：
+已通过旧 npm 包安装的用户，请先运行 `pi remove npm:pi-agy-bridge`，再安装新包，避免重复加载。通过 GitHub 安装的用户无需迁移。
 
 ```bash
-# 从 npm (Pi Package Marketplace) 安装
-pi install npm:pi-agy-bridge
+# 从 npm 安装
+pi install npm:@thierrymorel266/pi-agy-bridge
 
 # 或从 GitHub 安装
 pi install git:github.com/thierrymorel266-ops/pi-agy-bridge
 
 # 仅本次运行试用（不写入 ~/.pi/agent/settings.json）
-pi -e npm:pi-agy-bridge
+pi -e npm:@thierrymorel266/pi-agy-bridge
 ```
 
 ### 可选搭档（推荐同时安装以获得动态工具折叠与自适应 Diff）

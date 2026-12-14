@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.4] - 2026-12-14
+
+- Move the npm package to `@thierrymorel266/pi-agy-bridge`. The GitHub installation source and runtime behavior are unchanged.
+
 ## [0.1.3] - 2026-12-14
 
 - Separate ACP form elicitation from tool permissions. Pi question extensions now own their dialogs and return answers once. Adapt common option and multi-select spellings to the declared `ask_user` schema.
