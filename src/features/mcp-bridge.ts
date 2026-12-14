@@ -1,11 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import type { PiAgyConfig } from "../common/config.ts";
 import { BRIDGE_EXEC_TOOL_NAME, MIRROR_TOOL_NAME } from "../provider/mirror-tool.ts";
+import { unwrapAgyMcpName } from "../provider/mirror-present.ts";
+import { piToolArguments } from "./host-tools.ts";
 import type { RunRegistry } from "../provider/run-registry.ts";
 import type { AcpStdioMcpServer } from "../runtime/acp-client.ts";
 
@@ -33,7 +35,7 @@ export interface DiscoveredMcpToolStatus {
   description: string;
   exposure: string;
   source: string;
-  status: "exposed" | "disabled" | "builtin_excluded" | "internal_excluded" | "not_allowlisted";
+  status: "exposed" | "disabled" | "builtin_excluded" | "internal_excluded" | "not_allowlisted" | "inactive";
 }
 
 export interface ExposedMcpTool {
@@ -48,13 +50,11 @@ export function mcpServerKey(port: number): string {
   return `pi-agy-bridge-${port}`;
 }
 
-export function isOwnBridgeMcpCall(rawToolName: string, bridgeServerName?: string): boolean {
-  const name = rawToolName.trim();
-  if (!name) return false;
-  if (bridgeServerName && (name.startsWith(`mcp__${bridgeServerName}__`) || name.includes(bridgeServerName))) {
-    return true;
-  }
-  return /^mcp__pi-agy-bridge-\d+__/i.test(name);
+export function isOwnBridgeMcpCall(rawToolName: string, bridgeServerName?: string, args?: unknown): boolean {
+  const { server } = unwrapAgyMcpName(rawToolName, args);
+  if (server) return bridgeServerName ? server === bridgeServerName : /^pi-agy-bridge-\d+$/i.test(server);
+  // ACP can use a human-readable title rather than a namespaced tool name.
+  return !!bridgeServerName && rawToolName.split(/[^a-zA-Z0-9-]+/).includes(bridgeServerName);
 }
 
 /**
@@ -144,15 +144,12 @@ export function classifyDiscoveredTools(
       continue;
     }
 
-    catalog.push({
-      name: t.name,
-      description: t.description ?? "",
-      exposure,
-      source,
-      status: "exposed",
-    });
-
-    const isDirectActive = activeToolNames.has(t.name) && (exposure === "direct" || exposure === "model-only");
+    // A model-only tool such as ask_user cannot be nested inside ctx.executeTool().
+    const isDirectActive = activeToolNames.has(t.name);
+    const callable = (exposure === "codemode" || exposure === "deferred") && activeToolNames.has(BRIDGE_EXEC_TOOL_NAME);
+    const status = isDirectActive || callable ? "exposed" : "inactive";
+    catalog.push({ name: t.name, description: t.description ?? "", exposure, source, status });
+    if (status === "inactive") continue;
     exposed.push({
       name: t.name,
       piName: t.name,
@@ -203,6 +200,8 @@ function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
   res.writeHead(status, {
+    // A completed long poll or tool call must not keep a shutting-down bridge alive.
+    Connection: "close",
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(text),
   });
@@ -223,7 +222,9 @@ export class ReverseMcpBridge {
   private portValue = 0;
   private epoch = 0;
   private waiters = new Set<() => void>();
-  private tempCliConfigDir: string | null = null;
+  private readonly cliDirs = new Set<string>();
+  private readonly pending = new Set<() => void>();
+  private starting?: Promise<void>;
 
   constructor(
     deps: {
@@ -271,18 +272,16 @@ export class ReverseMcpBridge {
     ).catalog;
   }
 
-  getExposedTools(): ExposedMcpTool[] {
+  getExposedTools(route?: string): ExposedMcpTool[] {
     const cfg = this.deps.getConfig();
     if (!cfg.enabled || !cfg.mcpBridge) return [];
-    return classifyDiscoveredTools(
-      this.deps.getAllTools(),
-      new Set(this.deps.getActiveTools()),
-      cfg,
-    ).exposed;
+    const declared = route ? this.deps.runs.getActiveTurn(route)?.declaredTools : undefined;
+    const active = this.deps.getActiveTools().filter((name) => !declared || declared.has(name) || INTERNAL_AGY_LINK_TOOLS.has(name));
+    return classifyDiscoveredTools(this.deps.getAllTools(), new Set(active), cfg).exposed;
   }
 
   acpMcpServer(route: string): AcpStdioMcpServer | null {
-    if (!this.isRunning() || this.getExposedTools().length === 0) return null;
+    if (!this.isRunning() || this.getExposedTools(route).length === 0) return null;
     return {
       name: this.serverName,
       command: process.execPath,
@@ -291,15 +290,16 @@ export class ReverseMcpBridge {
         { name: "PI_AGY_MCP_URL", value: this.url },
         { name: "PI_AGY_MCP_TOKEN", value: this.token },
         { name: "PI_AGY_MCP_ROUTE", value: route },
-        { name: "PI_AGY_MCP_SESSION", value: route },
       ],
     };
   }
 
-  /** Write a private per-process `.agents/mcp_config.json` dir for CLI `-p --add-dir` fallback. */
+  /** Each CLI invocation needs its own route even when a second session starts concurrently. */
   ensureCliAddDir(stateBaseDir: string, route: string): string | null {
-    if (!this.isRunning() || this.getExposedTools().length === 0) return null;
-    const rootDir = join(stateBaseDir, `mcp-cli-${process.pid}`);
+    if (!this.isRunning() || this.getExposedTools(route).length === 0) return null;
+    mkdirSync(stateBaseDir, { recursive: true });
+    const rootDir = mkdtempSync(join(stateBaseDir, `mcp-cli-${process.pid}-`));
+    this.cliDirs.add(rootDir);
     const agentsDir = join(rootDir, ".agents");
     mkdirSync(agentsDir, { recursive: true });
     const cfgFile = join(agentsDir, "mcp_config.json");
@@ -316,7 +316,6 @@ export class ReverseMcpBridge {
                 PI_AGY_MCP_URL: this.url,
                 PI_AGY_MCP_TOKEN: this.token,
                 PI_AGY_MCP_ROUTE: route,
-                PI_AGY_MCP_SESSION: route,
               },
             },
           },
@@ -326,14 +325,31 @@ export class ReverseMcpBridge {
       ),
       { encoding: "utf8", mode: 0o600 },
     );
-    this.tempCliConfigDir = rootDir;
     return rootDir;
+  }
+
+  releaseCliAddDir(dir: string): void {
+    if (!this.cliDirs.has(dir)) return;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      this.cliDirs.delete(dir);
+    } catch {
+      // Retry when the bridge closes, e.g. if a CLI child still has the file open.
+    }
   }
 
   async start(): Promise<void> {
     if (this.server) return;
+    this.starting ??= this.listen().finally(() => { this.starting = undefined; });
+    await this.starting;
+  }
+
+  private async listen(): Promise<void> {
     const srv = createServer((req, res) => {
-      void this.handleHttp(req, res);
+      void this.handleHttp(req, res).catch((err) => {
+        if (!res.headersSent && !res.destroyed) sendJson(res, 500, { ok: false, error: String(err) });
+        else res.destroy();
+      });
     });
     await new Promise<void>((resolve, reject) => {
       srv.once("error", reject);
@@ -357,7 +373,8 @@ export class ReverseMcpBridge {
 
     const u = new URL(req.url ?? "/", "http://127.0.0.1");
     if (u.pathname === "/tools") {
-      const exposed = this.getExposedTools().map((t) => ({
+      const route = u.searchParams.get("route") ?? undefined;
+      const exposed = this.getExposedTools(route).map((t) => ({
         name: t.name,
         description: t.description,
         inputSchema: t.inputSchema,
@@ -411,7 +428,7 @@ export class ReverseMcpBridge {
         (typeof req.headers["x-pi-route"] === "string" && req.headers["x-pi-route"].trim()) ||
         "";
 
-      const exposed = this.getExposedTools().find((t) => t.name === requestedName);
+      const exposed = this.getExposedTools(route).find((t) => t.name === requestedName);
       if (!exposed) {
         sendJson(res, 404, { ok: false, error: `Tool not exposed: ${requestedName}` });
         return;
@@ -427,12 +444,15 @@ export class ReverseMcpBridge {
       }
 
       const callId = `agybridge_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+      const cancel = () => turn.rejectBridgeCall(callId, "MCP client disconnected");
+      res.once("close", cancel);
+      this.pending.add(cancel);
       try {
         const result = await new Promise<{ ok: boolean; text: string; isError: boolean }>((resolve, reject) => {
           turn.registerBridgeCall(callId, {
             callId,
             piToolName: exposed.piName,
-            rawArgs: args,
+            rawArgs: piToolArguments(exposed, args),
             isDirectActive: exposed.isDirectActive,
             resolve,
             reject,
@@ -449,6 +469,9 @@ export class ReverseMcpBridge {
           content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
           isError: true,
         });
+      } finally {
+        this.pending.delete(cancel);
+        res.off("close", cancel);
       }
       return;
     }
@@ -459,14 +482,9 @@ export class ReverseMcpBridge {
   async close(): Promise<void> {
     for (const wake of [...this.waiters]) wake();
     this.waiters.clear();
-    if (this.tempCliConfigDir && existsSync(this.tempCliConfigDir)) {
-      try {
-        rmSync(this.tempCliConfigDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-      this.tempCliConfigDir = null;
-    }
+    if (this.starting) await this.starting.catch(() => undefined);
+    for (const cancel of this.pending) cancel();
+    for (const dir of this.cliDirs) this.releaseCliAddDir(dir);
     const srv = this.server;
     this.server = null;
     this.portValue = 0;

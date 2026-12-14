@@ -154,12 +154,18 @@ export class ConversationActivityTailer {
   private transcriptCursor: JsonlTailCursor | null = null;
   private readonly taskCursors = new Map<string, JsonlTailCursor>();
 
-  constructor(conversationId: string, stateRoot = agyCliStateRoot()) {
+  constructor(conversationId: string, stateRoot = agyCliStateRoot(), skipExisting = false) {
     this.conversationId = conversationId;
     this.stateRoot = stateRoot;
+    // Seek only files that already exist before the next prompt starts.
+    if (skipExisting) this.readAvailable(true);
   }
 
-  poll(): {
+  poll() {
+    return this.readAvailable(false);
+  }
+
+  private readAvailable(seekToEnd: boolean): {
     responses: ParsedTranscriptLine[];
     backgroundLogs: Array<{ taskId: string; lines: string[]; skipped: number }>;
   } {
@@ -169,7 +175,7 @@ export class ConversationActivityTailer {
     const txFile = resolveBrainTranscriptFile(this.conversationId, this.stateRoot);
     if (txFile) {
       if (!this.transcriptCursor || this.transcriptCursor.path !== txFile) {
-        this.transcriptCursor = createTailCursor(txFile, false);
+        this.transcriptCursor = createTailCursor(txFile, seekToEnd);
       }
       for (const line of readTailLines(this.transcriptCursor)) {
         const parsed = parseTranscriptJsonlLine(line);
@@ -188,7 +194,7 @@ export class ConversationActivityTailer {
           const filePath = join(tasksDir, name);
           let cursor = this.taskCursors.get(taskId);
           if (!cursor) {
-            cursor = createTailCursor(filePath, false);
+            cursor = createTailCursor(filePath, seekToEnd);
             this.taskCursors.set(taskId, cursor);
           }
           const lines = readTailLines(cursor);

@@ -101,7 +101,10 @@ export class ActiveTurnController {
   readonly queue: TurnQueueItem[] = [];
   private waiters: Array<() => void> = [];
   private readonly pendingBridgeCalls = new Map<string, PendingBridgeToolCall>();
-  private readonly seenBridgeToolCallIds = new Set<string>();
+  declaredTools?: ReadonlySet<string>;
+  awaitingToolCallId?: string;
+  messageWatermark = 0;
+  hasBridgedTool = false;
   finished = false;
   conversationId?: string;
   finalUsage?: RawUsage;
@@ -121,6 +124,11 @@ export class ActiveTurnController {
   }
 
   enqueue(item: TurnQueueItem): void {
+    if (this.abortController.signal.aborted && item.kind !== "turn_abort") return;
+    if (item.kind === "turn_done") {
+      this.finished = true;
+      for (const id of this.pendingBridgeCalls.keys()) this.rejectBridgeCall(id, item.error || "Antigravity turn ended");
+    }
     this.queue.push(item);
     const w = this.waiters.splice(0);
     for (const wake of w) wake();
@@ -136,6 +144,7 @@ export class ActiveTurnController {
   }
 
   registerBridgeCall(callId: string, call: PendingBridgeToolCall): void {
+    this.hasBridgedTool = true;
     this.pendingBridgeCalls.set(callId, call);
     this.enqueue({ kind: "bridge_tool", bridgeCall: call });
   }
@@ -144,21 +153,34 @@ export class ActiveTurnController {
     const call = this.pendingBridgeCalls.get(toolCallId);
     if (!call) return false;
     this.pendingBridgeCalls.delete(toolCallId);
-    this.seenBridgeToolCallIds.add(toolCallId);
     call.resolve(outcome);
     return true;
   }
 
-  hasPendingBridgeCall(toolCallId: string): boolean {
-    return this.pendingBridgeCalls.has(toolCallId);
+  rejectBridgeCall(toolCallId: string, reason: string): void {
+    const call = this.pendingBridgeCalls.get(toolCallId);
+    if (!call) return;
+    this.pendingBridgeCalls.delete(toolCallId);
+    const index = this.queue.findIndex((item) => item.kind === "bridge_tool" && item.bridgeCall === call);
+    if (index >= 0) this.queue.splice(index, 1);
+    call.reject(new Error(reason));
   }
 
-  hasPendingItems(): boolean {
-    return this.queue.length > 0 || this.pendingBridgeCalls.size > 0;
+  private outerSignal?: AbortSignal;
+  private readonly abortFromHost = () => this.cancelAllPending("Aborted by user");
+
+  watchAbort(signal?: AbortSignal): void {
+    if (signal === this.outerSignal) return;
+    this.outerSignal?.removeEventListener("abort", this.abortFromHost);
+    this.outerSignal = signal;
+    if (signal?.aborted) this.abortFromHost();
+    else signal?.addEventListener("abort", this.abortFromHost, { once: true });
   }
 
   cancelAllPending(reason: string): void {
+    if (this.abortController.signal.aborted) return;
     this.finished = true;
+    this.queue.length = 0;
     for (const call of this.pendingBridgeCalls.values()) {
       call.reject(new Error(reason));
     }
@@ -189,6 +211,7 @@ export class RunRegistry {
 
   setActiveTurn(sessionKey: string, turn: ActiveTurnController): void {
     this.activeTurns.set(sessionKey, turn);
+    turn.abortController.signal.addEventListener("abort", () => this.clearActiveTurn(sessionKey, turn), { once: true });
   }
 
   getActiveTurn(sessionKey: string): ActiveTurnController | undefined {
@@ -197,6 +220,7 @@ export class RunRegistry {
 
   clearActiveTurn(sessionKey: string, turn: ActiveTurnController): void {
     if (this.activeTurns.get(sessionKey) === turn) {
+      turn.watchAbort(undefined);
       this.activeTurns.delete(sessionKey);
     }
   }

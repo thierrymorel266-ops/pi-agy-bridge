@@ -21,9 +21,11 @@ export class AcpPool {
     sandbox?: boolean;
     agent?: string;
     addDirs?: readonly string[];
+    formElicitation?: boolean;
   }): string {
     return JSON.stringify([
       opts.bin,
+      Boolean(opts.formElicitation),
       opts.cwd,
       opts.permissionMode,
       Boolean(opts.sandbox),

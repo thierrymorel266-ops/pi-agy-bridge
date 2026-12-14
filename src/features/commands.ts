@@ -289,7 +289,7 @@ export function registerAgyCommands(deps: CommandDeps): void {
 
       if (sub === "mcp") {
         const tools = mcpBridge.inspectTools();
-        const exposed = tools.filter((t) => t.status === "exposed").map((t) => t.name);
+        const exposed = mcpBridge.getExposedTools().map((t) => t.name);
         const excluded = tools.filter((t) => t.status === "builtin_excluded").map((t) => t.name);
         ctx.ui.notify(
           [
@@ -323,7 +323,7 @@ export function registerAgyCommands(deps: CommandDeps): void {
       if (sub === "session") {
         const sessionKey = deps.getCurrentSessionKey(ctx);
         if (rest[0] === "clear") {
-          sessions.clear(sessionKey);
+          await sessions.clear(sessionKey);
           ctx.ui.notify("已清除当前会话与 agy 对话 ID 的绑定", "info");
           return;
         }

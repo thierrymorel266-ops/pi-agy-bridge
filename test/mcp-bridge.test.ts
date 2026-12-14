@@ -1,4 +1,7 @@
 import { describe, it } from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -79,6 +82,18 @@ describe("ReverseMcpBridge tool discovery & schema doctor", () => {
     );
   });
 
+  it("exposes only tools Pi can actually run and keeps interactive tools as top-level calls", () => {
+    const tools = [
+      { ...fakeTool("ask_user"), exposure: "model-only" as const },
+      fakeTool("subagent"),
+      { ...fakeTool("lookup"), exposure: "deferred" as const },
+    ];
+    const inactive = classifyDiscoveredTools(tools, new Set(["agy_bridge_exec"]), DEFAULT_CONFIG);
+    assert.deepEqual(inactive.exposed.map((t) => t.name), ["lookup"]);
+    const active = classifyDiscoveredTools(tools, new Set(["ask_user", "subagent"]), DEFAULT_CONFIG);
+    assert.deepEqual(active.exposed.map((t) => [t.name, t.isDirectActive]), [["ask_user", true], ["subagent", true]]);
+  });
+
   it("repairs array schemas missing items and identifies own bridge calls", () => {
     const dirty = {
       type: "object",
@@ -102,11 +117,70 @@ describe("ReverseMcpBridge tool discovery & schema doctor", () => {
     assert.deepEqual(repaired.properties.nested.properties.ids.items, { type: "string" });
 
     assert.equal(isOwnBridgeMcpCall("mcp__pi-agy-bridge-4321__custom_db_query"), true);
+    assert.equal(isOwnBridgeMcpCall("mcp_pi-agy-bridge-4321_ask_user"), true);
     assert.equal(isOwnBridgeMcpCall("mcp__other_server__foo"), false);
+    const own = "pi-agy-bridge-4321";
+    assert.equal(isOwnBridgeMcpCall("call_mcp_tool", own, { ServerName: own, ToolName: "ask_user" }), true);
+    assert.equal(isOwnBridgeMcpCall("call_mcp_tool", own, { ServerName: "other", ToolName: "ask_user" }), false);
+    assert.equal(isOwnBridgeMcpCall(`mcp__${own}9__ask_user`, own), false);
+    assert.equal(isOwnBridgeMcpCall(`mcp__other__${own}`, own), false);
   });
 });
 
 describe("ReverseMcpBridge HTTP loopback & active turn relay", () => {
+  it("isolates CLI MCP settings for simultaneous parent and child sessions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agy-routes-"));
+    const bridge = new ReverseMcpBridge({
+      getAllTools: () => [fakeTool("subagent")], getActiveTools: () => ["subagent"],
+      getConfig: () => ({ ...DEFAULT_CONFIG, mcpBridge: true }), runs: new RunRegistry(),
+    });
+    try {
+      await bridge.start();
+      const parent = bridge.ensureCliAddDir(dir, "parent")!;
+      const child = bridge.ensureCliAddDir(dir, "子会话")!;
+      assert.notEqual(parent, child);
+      for (const [path, route] of [[parent, "parent"], [child, "子会话"]]) {
+        const cfg = JSON.parse(readFileSync(join(path!, ".agents", "mcp_config.json"), "utf8"));
+        assert.equal(cfg.mcpServers[bridge.serverName].env.PI_AGY_MCP_ROUTE, route);
+      }
+      await bridge.close();
+      assert.ok(!existsSync(parent) && !existsSync(child));
+    } finally {
+      await bridge.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses each route's tool list and rejects a disconnected client's pending call", { timeout: 3000 }, async () => {
+    const runs = new RunRegistry();
+    const turn = new ActiveTurnController("child", "test", runs.createRecording("test", process.cwd(), false), new AbortController());
+    turn.declaredTools = new Set(["subagent"]);
+    runs.setActiveTurn("child", turn);
+    const bridge = new ReverseMcpBridge({
+      getAllTools: () => [fakeTool("subagent"), fakeTool("ask_user")],
+      getActiveTools: () => ["subagent", "ask_user"], getConfig: () => ({ ...DEFAULT_CONFIG, mcpBridge: true }), runs,
+    });
+    await Promise.all([bridge.start(), bridge.start()]);
+    const headers = { Authorization: `Bearer ${bridge.token}` };
+    try {
+      const response = await fetch(`${bridge.url}/tools?route=child`, { headers });
+      const { tools } = await response.json() as { tools: Array<{ name: string }> };
+      assert.deepEqual(tools.map((t) => t.name), ["subagent"]);
+      const post = (name: string) => fetch(`${bridge.url}/call`, { method: "POST", headers, body: JSON.stringify({ route: "child", name }) });
+      assert.equal((await post("ask_user")).status, 404);
+      const call = post("subagent");
+      const event = await turn.nextEvent();
+      assert.equal(event.kind, "bridge_tool");
+      const closing = bridge.close();
+      const result = await (await call).json() as { isError: boolean };
+      assert.equal(result.isError, true);
+      await closing;
+    } finally {
+      runs.cancelAllActiveTurns("cleanup");
+      await bridge.close();
+    }
+  });
+
   it("enforces Bearer auth, serves /tools, and relays /call through ActiveTurnController", async () => {
     const runs = new RunRegistry();
     const rec = runs.createRecording("run-bridge", process.cwd(), false);

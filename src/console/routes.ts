@@ -85,7 +85,7 @@ export function createConsoleRequestHandler(deps: ConsoleBackendDeps) {
   };
 
   const unsubOrch = deps.orchestration.subscribe((snap) => {
-    broadcastSse("orchestration", snap);
+    if (snap.session === deps.getCurrentSessionKey()) broadcastSse("orchestration", snap);
   });
   const unsubCfg = deps.configStore.subscribe((cfg) => {
     broadcastSse("config", cfg);

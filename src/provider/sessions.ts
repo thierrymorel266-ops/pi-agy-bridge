@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { atomicWriteJson, stateDir } from "../common/config.ts";
 
 export interface SessionBinding {
@@ -17,15 +18,15 @@ export class SessionBindingStore {
   private readonly filePath: string;
   private readonly cache = new Map<string, SessionBinding>();
   private readonly activeLeafBySession = new Map<string, string>();
-  private readonly dirtyResetSessions = new Set<string>();
+  private readonly legacyFiles = new Map<string, string>();
 
   constructor(filePath: string = sessionsFilePath()) {
     this.filePath = filePath;
     this.loadFromDisk();
   }
 
-  private loadFromDisk(): void {
-    if (!existsSync(this.filePath)) return;
+  private loadFromDisk(forWrite = false): void {
+    this.cache.clear();
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Record<string, SessionBinding>;
       if (!parsed || typeof parsed !== "object") return;
@@ -34,34 +35,57 @@ export class SessionBindingStore {
           this.cache.set(k, v);
         }
       }
-    } catch {
-      // ignore corrupt session index
+    } catch (err) {
+      // Never replace an unreadable index with a single entry on a transient I/O failure.
+      if (forWrite && !(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
 
-  private persist(): void {
-    const out: Record<string, SessionBinding> = {};
-    // Merge latest on disk first so concurrent pi processes don't clobber unrelated keys
-    if (existsSync(this.filePath)) {
+  private async persist(sessionKey: string, binding?: SessionBinding, signal?: AbortSignal): Promise<void> {
+    // Independent Pi workers share one index. Serialize the whole read/merge/rename,
+    // yielding to the host while another process holds the directory lock.
+    const lock = `${this.filePath}.lock`;
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const deadline = Date.now() + 3000;
+    while (!signal?.aborted) {
       try {
-        const disk = JSON.parse(readFileSync(this.filePath, "utf8")) as Record<string, SessionBinding>;
-        if (disk && typeof disk === "object") {
-          for (const [k, v] of Object.entries(disk)) {
-            if (v && typeof v.conversationId === "string") out[k] = v;
+        mkdirSync(lock, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        const info = statSync(lock, { throwIfNoEntry: false });
+        if (info?.isDirectory() && Date.now() - info.mtimeMs > 60_000) {
+          // Recover the empty lock directory a crashed writer may have left behind.
+          try {
+            rmdirSync(lock);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
           }
         }
-      } catch {
-        // ignore
+        if (Date.now() >= deadline) throw new Error("Timed out waiting for the Antigravity session index");
+        await delay(10, undefined, { signal });
+        continue;
+      }
+      try {
+        this.loadFromDisk(true);
+        const legacy = this.legacyFiles.get(sessionKey);
+        if (legacy) this.cache.delete(legacy);
+        if (binding) this.cache.set(sessionKey, binding);
+        else this.cache.delete(sessionKey);
+        atomicWriteJson(this.filePath, this.all());
+        this.legacyFiles.delete(sessionKey);
+        return;
+      } finally {
+        rmdirSync(lock);
       }
     }
-    for (const [k, v] of this.cache.entries()) {
-      out[k] = v;
-    }
-    for (const k of this.dirtyResetSessions) {
-      if (!this.cache.has(k)) delete out[k];
-    }
-    this.dirtyResetSessions.clear();
-    atomicWriteJson(this.filePath, out);
+  }
+
+  // Older hosts may have used a file path when no provider session id was supplied.
+  // Migrate only the current file, and only on a successful write or explicit clear.
+  noteSessionFile(sessionKey: string, file: string | undefined): void {
+    const path = file?.trim();
+    if (path && path !== sessionKey && this.cache.has(path)) this.legacyFiles.set(sessionKey, path);
+    else this.legacyFiles.delete(sessionKey);
   }
 
   setCurrentLeaf(sessionKey: string, leafId: string | undefined): void {
@@ -74,29 +98,20 @@ export class SessionBindingStore {
     return this.activeLeafBySession.get(sessionKey);
   }
 
-  markBranchChanged(sessionKey: string): void {
-    if (!sessionKey) return;
-    this.cache.delete(sessionKey);
-    this.dirtyResetSessions.add(sessionKey);
-    this.persist();
+  markBranchChanged(sessionKey: string): Promise<void> {
+    return this.clear(sessionKey);
   }
 
   get(sessionKey: string): SessionBinding | undefined {
-    return this.cache.get(sessionKey);
+    return this.cache.get(sessionKey) ?? this.cache.get(this.legacyFiles.get(sessionKey) ?? "");
   }
 
-  set(sessionKey: string, binding: SessionBinding): void {
-    if (!sessionKey || !binding.conversationId) return;
-    this.cache.set(sessionKey, binding);
-    this.dirtyResetSessions.delete(sessionKey);
-    this.persist();
+  async set(sessionKey: string, binding: SessionBinding, signal?: AbortSignal): Promise<void> {
+    if (sessionKey && binding.conversationId) await this.persist(sessionKey, binding, signal);
   }
 
-  clear(sessionKey: string): void {
-    if (!sessionKey) return;
-    this.cache.delete(sessionKey);
-    this.dirtyResetSessions.add(sessionKey);
-    this.persist();
+  async clear(sessionKey: string): Promise<void> {
+    if (sessionKey) await this.persist(sessionKey);
   }
 
   all(): Record<string, SessionBinding> {

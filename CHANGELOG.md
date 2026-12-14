@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3] - 2026-12-14
+
+- Separate ACP form elicitation from tool permissions. Pi question extensions now own their dialogs and return answers once. Adapt common option and multi-select spellings to the declared `ask_user` schema.
+- Preserve the single, parallel and chained calls of Pi's bundled `subagent` example. Respect restricted worker tool sets and avoid duplicate MCP tool cards.
+- Fix stale tool availability, interrupted turns, duplicated answers and usage on resume, CLI final response delivery and failure reporting. Keep concurrent CLI bridge settings separate and refresh cached ACP sessions when their MCP server attachment changes.
+- Serialize session index updates across Pi workers to prevent lost conversation bindings during parallel subagent runs.
+- Refresh the console's MCP tool list after changes, preserve hidden disabled entries and keep orchestration events scoped to the current Pi session.
+
 ## [0.1.2] - 2026-12-10
 
 - Extract `tool_info.parameters` and `tool_info.output` (plus `tool_info.error`) from `agy --output-format stream-json` tool step updates so mirrored `agy_tool` cards carry full arguments and output in CLI fallback / CLI mode.

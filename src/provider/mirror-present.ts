@@ -41,15 +41,14 @@ export function unwrapAgyMcpName(toolName: string, input: unknown): { tool: stri
   const obj = asObj(input);
   const clean = toolName.trim();
   if (/^(?:call_mcp_tool|callMcpTool|call_mcp|mcp_call)$/i.test(clean)) {
-    const innerTool = pickString(obj, "tool", "toolName", "name", "ToolName") ?? clean;
-    const server = pickString(obj, "server", "serverName", "ServerName");
-    const innerArgs = asObj(obj.arguments ?? obj.args ?? obj.input);
+    const innerTool = pickString(obj, "tool", "toolName", "name", "ToolName", "tool_name") ?? clean;
+    const server = pickString(obj, "server", "serverName", "ServerName", "server_name");
+    const innerArgs = asObj(obj.arguments ?? obj.Arguments ?? obj.args ?? obj.input);
     return { tool: innerTool, ...(server ? { server } : {}), input: innerArgs };
   }
-  if (/^mcp__([^_]+(?:-[^_]+)*)__(.+)$/i.test(clean)) {
-    const m = clean.match(/^mcp__([^_]+(?:-[^_]+)*)__(.+)$/i)!;
-    return { tool: m[2]!, server: m[1]!, input: obj };
-  }
+  // agy uses single underscores. Only split that ambiguous form for our known server prefix.
+  const namespaced = clean.match(/^mcp_(pi-agy-bridge-\d+)_(.+)$/i) ?? clean.match(/^mcp__(.+?)__(.+)$/i);
+  if (namespaced) return { tool: namespaced[2]!, server: namespaced[1]!, input: obj };
   return { tool: clean, input: obj };
 }
 

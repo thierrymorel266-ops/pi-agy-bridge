@@ -29,8 +29,9 @@ import {
 function resolveSessionKey(ctx: ExtensionContext | undefined): string {
   if (!ctx) return "default";
   return (
-    ctx.sessionManager.getSessionFile()?.trim() ||
+    // Pi passes getSessionId() to the provider, including for persisted sessions.
     ctx.sessionManager.getSessionId()?.trim() ||
+    ctx.sessionManager.getSessionFile()?.trim() ||
     ctx.cwd ||
     "default"
   );
@@ -86,7 +87,8 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
         },
         getCurrentSessionKey: () => currentSessionKey,
         getCurrentCwd: () => currentCwd,
-        getUi: () => currentCtx?.ui,
+        getActiveTools: () => pi.getActiveTools(),
+        getUi: () => currentCtx?.hasUI ? currentCtx.ui : undefined,
         mcpBridge,
       }) as unknown as import("@earendil-works/pi-coding-agent").ProviderConfig["streamSimple"],
       refreshModels: async ({ signal }) => {
@@ -179,6 +181,7 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
     currentCtx = ctx;
     currentCwd = ctx.cwd || process.cwd();
     currentSessionKey = resolveSessionKey(ctx);
+    sessions.noteSessionFile(currentSessionKey, ctx.sessionManager.getSessionFile());
     currentModelId = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
     sessions.setCurrentLeaf(currentSessionKey, ctx.sessionManager.getLeafId() ?? undefined);
   };
@@ -207,14 +210,6 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
 
   pi.on("before_agent_start", async (_event, ctx) => {
     refreshContextPointer(ctx);
-    const cfg = configStore.get();
-    const activeProvider = cfg.providerId || providerId;
-    if (ctx.model?.provider === activeProvider && cfg.enabled && cfg.mcpBridge && !mcpBridge.isRunning()) {
-      await mcpBridge.start().catch(() => undefined);
-    }
-    if (mcpBridge.isRunning()) {
-      mcpBridge.noteToolsChanged();
-    }
   });
 
   pi.on("model_select", async (event, ctx) => {
@@ -226,7 +221,7 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
   pi.on("session_tree", async (event, ctx) => {
     refreshContextPointer(ctx);
     sessions.setCurrentLeaf(currentSessionKey, event.newLeafId ?? undefined);
-    sessions.markBranchChanged(currentSessionKey);
+    await sessions.markBranchChanged(currentSessionKey);
   });
 
   pi.on("session_before_fork", async (_event, ctx) => {
@@ -235,7 +230,7 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
 
   pi.on("session_compact", async (_event, ctx) => {
     refreshContextPointer(ctx);
-    sessions.markBranchChanged(currentSessionKey);
+    await sessions.markBranchChanged(currentSessionKey);
   });
 
   pi.on("agent_end", async (_event, ctx) => {
@@ -245,8 +240,9 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
 
   pi.on("agent_settled", async (event, ctx) => {
     refreshContextPointer(ctx);
-    if (event.aborted) {
-      runs.cancelAllActiveTurns("Agent run aborted");
+    const turn = runs.getActiveTurn(currentSessionKey);
+    if (turn && (event.aborted || turn.awaitingToolCallId)) {
+      turn.cancelAllPending(event.aborted ? "Agent run aborted" : "Pi ended before returning the tool result");
     }
     syncOrchestrationWidget(ctx, configStore.get(), orchestration, currentSessionKey);
   });

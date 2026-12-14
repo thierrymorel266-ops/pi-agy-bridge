@@ -262,7 +262,10 @@ function setTab(tab) {
   location.hash = "#" + tab;
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== "panel-" + tab));
-  if (tab === "runtime") void loadRuntimeExtras();
+  if (tab === "runtime") {
+    if (state.status) void refreshAll();
+    void loadRuntimeExtras();
+  }
 }
 document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
 
@@ -591,7 +594,7 @@ function renderFeatures() {
             <button class="btn" id="btn-save-shortcut">应用</button>
           </div>
         </div>
-        \${toggleRow("nativeSubagents", "允许 agy 原生子代理工具记录", "在编排面板追踪 invoke_subagent / send_message 等原生子代理活动", cfg.nativeSubagents)}
+        \${toggleRow("nativeSubagents", "显示 agy 原生子代理记录", "从下一轮起在编排面板追踪 invoke_subagent。Pi 的 subagent 由反向 MCP 工具桥控制。", cfg.nativeSubagents)}
       </div>
     </div>\`;
 
@@ -606,9 +609,7 @@ function renderFeatures() {
 
 async function loadRuntimeExtras() {
   try {
-    const [mcpRes, ecoRes] = await Promise.all([api("/api/mcp-tools"), api("/api/ecosystem")]);
-    state.mcpTools = mcpRes.tools || [];
-    state.ecosystem = ecoRes;
+    state.ecosystem = await api("/api/ecosystem");
     renderRuntime();
   } catch (e) {
     toast("加载运行态信息失败: " + e.message);
@@ -622,16 +623,17 @@ function renderRuntime() {
   const cfg = s.config;
 
   const toolsHtml = (state.mcpTools || []).map((t) => {
-    const locked = t.status === "builtin_excluded" || t.status === "internal_excluded";
+    const locked = !["exposed", "disabled"].includes(t.status);
     const checked = t.status === "exposed";
-    const tag = t.status === "exposed" ? "ok" : t.status === "disabled" ? "err" : "";
-    const label = t.status === "builtin_excluded"
-      ? "默认已屏蔽 (agy 自带)"
-      : t.status === "internal_excluded"
-        ? "内部桥接工具 (始终屏蔽)"
-        : t.status === "exposed"
-          ? "已暴露给 agy"
-          : "已禁用";
+    const tag = checked && cfg.mcpBridge && cfg.enabled ? "ok" : t.status === "disabled" ? "err" : "";
+    const label = {
+      builtin_excluded: "默认已屏蔽 (agy 自带)",
+      internal_excluded: "内部或隐藏工具",
+      inactive: "当前 Pi 会话不可用",
+      not_allowlisted: "未列入允许名单",
+      exposed: cfg.mcpBridge && cfg.enabled ? "已选用，Antigravity 回合可用" : "启用桥接后可用",
+      disabled: "已禁用",
+    }[t.status];
     return \`<div class="model-item">
       <div>
         <div><code>\${esc(t.name)}</code> <span class="pill \${tag}">\${label}</span></div>
@@ -704,7 +706,7 @@ function renderRuntime() {
           </div></div>
         </div>
         \${toggleRow("mcpSchemaDoctor", "Schema Doctor（自动补全数组 items）", "防止第三方工具因缺少 items 触发 400 INVALID_ARGUMENT", cfg.mcpSchemaDoctor)}
-        \${toggleRow("askQuestionBridge", "桥接 ask_question 到 Pi 交互", "在终端原生弹窗回答 agy 的提问", cfg.askQuestionBridge)}
+        \${toggleRow("askQuestionBridge", "在 Pi 中回答 agy 原生提问", "仅用于 ACP 表单。第三方 ask_user 由上方反向 MCP 工具桥和下方工具勾选控制。", cfg.askQuestionBridge)}
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px">\${toolsHtml}</div>
       </div>
 
@@ -743,10 +745,13 @@ function renderRuntime() {
   };
   el.querySelectorAll(".chk-mcp-tool").forEach((chk) => {
     chk.onchange = () => {
-      const disabled = Array.from(el.querySelectorAll(".chk-mcp-tool"))
-        .filter((c) => !c.disabled && !c.checked)
-        .map((c) => c.dataset.name);
-      void patchConfig({ mcpDisabledTools: disabled });
+      const disabled = new Set(cfg.mcpDisabledTools || []);
+      for (const c of el.querySelectorAll(".chk-mcp-tool")) {
+        if (c.disabled) continue;
+        if (c.checked) disabled.delete(c.dataset.name);
+        else disabled.add(c.dataset.name);
+      }
+      void patchConfig({ mcpDisabledTools: [...disabled] });
     };
   });
   el.querySelectorAll("button[data-plugin-id]").forEach((btn) => {
@@ -789,8 +794,14 @@ function renderAll() {
   if (activeTab === "runtime") renderRuntime();
 }
 
+let refreshId = 0;
 async function refreshAll() {
-  const [st, orch] = await Promise.all([api("/api/status"), api("/api/orchestration")]);
+  const id = ++refreshId;
+  const [st, orch, mcp] = await Promise.all([
+    api("/api/status"), api("/api/orchestration"), activeTab === "runtime" ? api("/api/mcp-tools") : null,
+  ]);
+  if (id !== refreshId) return;
+  if (mcp) state.mcpTools = mcp.tools || [];
   state.status = st;
   state.orchestration = orch.orchestration ?? null;
   renderAll();

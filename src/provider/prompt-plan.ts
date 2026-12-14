@@ -161,6 +161,7 @@ export function buildPromptPlan(opts: {
   cloakSystemPrompt: boolean;
   providerId?: string;
   systemPrompt?: string;
+  hostToolInstructions?: string;
   contextTransferDir?: string;
 }): PromptPlan {
   const msgs = opts.messages.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"));
@@ -212,6 +213,8 @@ export function buildPromptPlan(opts: {
   }
 
   const parts: string[] = [];
+  // The bridge name includes a local port and may change even on a resumed conversation.
+  if (opts.hostToolInstructions && !/^\s*\/[\w-]+(?:\s|$)/.test(trailing.text)) parts.push(opts.hostToolInstructions);
   if (!conversationId && opts.systemPrompt && opts.systemPrompt.trim() !== "") {
     const cleanedSys = cloakPromptText(opts.systemPrompt.trim(), opts.cloakSystemPrompt);
     // Keep only concise project/instructions context so agy's own harness stays primary

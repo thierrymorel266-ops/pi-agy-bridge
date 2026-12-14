@@ -372,6 +372,11 @@ export function extractCurrentModelId(result: Record<string, unknown>): string |
   return typeof id === "string" && id.trim() !== "" ? id.trim() : undefined;
 }
 
+export type AcpFormValue = string | boolean | number | string[];
+export type AcpFormResult =
+  | { action: "accept"; content: Record<string, AcpFormValue> }
+  | { action: "decline" | "cancel" };
+
 export type AcpPermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
 
 export function describePermissionRequest(params: Record<string, unknown>): {

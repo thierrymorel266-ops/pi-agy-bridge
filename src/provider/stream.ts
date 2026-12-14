@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   createAssistantMessageEventStream,
+  getCurrentSystemPrompt,
+  getCurrentTools,
   type AssistantMessage,
   type AssistantMessageEventStream,
   type JsonObject,
@@ -28,9 +30,10 @@ import {
   type RawUsage,
   type SeatRole,
 } from "../common/types.ts";
+import { hostToolInstructions } from "../features/host-tools.ts";
 import { promptQuestionViaPiUi } from "../features/ask-question.ts";
 import { isOwnBridgeMcpCall, type ReverseMcpBridge } from "../features/mcp-bridge.ts";
-import type { OrchestrationHub, OrchestrationLedger } from "../features/orchestration/ledger.ts";
+import type { OrchestrationHub } from "../features/orchestration/ledger.ts";
 import type { AcpPool } from "../runtime/acp-pool.ts";
 import {
   acpPromptResultToEvent,
@@ -45,7 +48,6 @@ import { BRIDGE_EXEC_TOOL_NAME, MIRROR_TOOL_NAME } from "./mirror-tool.ts";
 import { buildPromptPlan, defaultMediaDir, stageImagesToDisk } from "./prompt-plan.ts";
 import {
   ActiveTurnController,
-  type RunRecording,
   type RunRegistry,
 } from "./run-registry.ts";
 import type { SessionBindingStore } from "./sessions.ts";
@@ -61,6 +63,7 @@ export interface StreamDependencies {
   onEffortRefused: (modelId: string) => void;
   getCurrentSessionKey: () => string;
   getCurrentCwd: () => string;
+  getActiveTools?: () => readonly string[];
   getUi: () => import("@earendil-works/pi-coding-agent").ExtensionUIContext | undefined;
   mcpBridge?: ReverseMcpBridge;
 }
@@ -96,39 +99,15 @@ function toPiUsage(raw: RawUsage | undefined, contextSizeFallback?: number): Usa
   };
 }
 
-function extractSystemPromptText(context: TranscriptContext): string {
-  for (const m of context.messages) {
-    if (m.role === "system") {
-      if (typeof m.content === "string" && m.content.trim() !== "") return m.content;
-    }
-  }
-  return "";
-}
-
-function extractTrailingToolResults(context: TranscriptContext): Array<{
-  toolCallId: string;
-  toolName: string;
-  text: string;
-  isError: boolean;
-}> {
-  const out: Array<{ toolCallId: string; toolName: string; text: string; isError: boolean }> = [];
+function findToolResult(context: TranscriptContext, toolCallId: string) {
   for (let i = context.messages.length - 1; i >= 0; i--) {
     const m = context.messages[i]!;
     if (m.role === "assistant") break;
-    if (m.role === "toolResult") {
-      const text = (m.content ?? [])
-        .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n");
-      out.unshift({
-        toolCallId: m.toolCallId,
-        toolName: m.toolName,
-        text,
-        isError: Boolean(m.isError),
-      });
-    }
+    if (m.role !== "toolResult" || m.toolCallId !== toolCallId) continue;
+    const text = m.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    return { toolCallId, text, isError: m.isError, messageCount: i + 1 };
   }
-  return out;
+  return undefined;
 }
 
 function mergeUsageSum(target: RawUsage, add: RawUsage | undefined): void {
@@ -153,57 +132,41 @@ export function createAgyStreamSimple(deps: StreamDependencies) {
     options?: SimpleStreamOptions,
   ): AssistantMessageEventStream {
     const stream = createAssistantMessageEventStream();
+    const fail = (reason: string) => {
+      const error = emptyAssistantMessage(model, options, "error", reason);
+      stream.push({ type: "error", reason: "error", error });
+      stream.end(error);
+      return stream;
+    };
     const sessionKey = (options?.sessionId?.trim() || deps.getCurrentSessionKey() || "default").trim();
     const activeTurn = deps.runs.getActiveTurn(sessionKey);
 
-    // Continuation after Pi executed a mirrored `agy_tool` or bridged Pi tool!
-    if (activeTurn && (!activeTurn.finished || activeTurn.hasPendingItems())) {
-      const results = extractTrailingToolResults(context);
-      for (const tr of results) {
-        if (activeTurn.hasPendingBridgeCall(tr.toolCallId)) {
-          activeTurn.resolveBridgeResult(tr.toolCallId, {
-            ok: !tr.isError,
-            text: tr.text,
-            isError: tr.isError,
-          });
-        }
+    // Only an answer to the call we emitted can resume a suspended stream.
+    if (activeTurn?.awaitingToolCallId) {
+      const result = findToolResult(context, activeTurn.awaitingToolCallId);
+      if (result) {
+        activeTurn.awaitingToolCallId = undefined;
+        activeTurn.messageWatermark = result.messageCount;
+        activeTurn.watchAbort(options?.signal);
+        activeTurn.resolveBridgeResult(result.toolCallId, {
+          ok: !result.isError, text: result.text, isError: result.isError,
+        });
+        void pumpActiveTurnToStream({ stream, model, options, turn: activeTurn, deps });
+        return stream;
       }
-      void pumpActiveTurnToStream({
-        stream,
-        model,
-        options,
-        turn: activeTurn,
-        deps,
-        isContinuation: true,
-      });
-      return stream;
+      const reason = "Pi did not return the pending tool result";
+      activeTurn.cancelAllPending(reason);
+      // A fresh user message can start a new turn. Never replay the previous
+      // prompt for an orphaned or mismatched tool result.
+      if (context.messages.findLast((m) => m.role !== "system")?.role !== "user") return fail(reason);
+    } else if (activeTurn) {
+      return fail("Another Antigravity request is running for this Pi session.");
     }
 
-    // Start a new agy turn
     const cfg = deps.configStore.get();
-    if (!cfg.enabled) {
-      queueMicrotask(() => {
-        const msg = emptyAssistantMessage(model, options, "error", "pi-agy-bridge is disabled in config.");
-        stream.push({ type: "error", reason: "error", error: msg });
-        stream.end(msg);
-      });
-      return stream;
-    }
-
+    if (!cfg.enabled) return fail("pi-agy-bridge is disabled in config.");
     const bin = findAgyBinary(cfg.agyBin);
-    if (!bin) {
-      queueMicrotask(() => {
-        const msg = emptyAssistantMessage(
-          model,
-          options,
-          "error",
-          "Google Antigravity `agy` CLI was not found. Install agy >= 1.5 and sign in via `agy` in terminal.",
-        );
-        stream.push({ type: "error", reason: "error", error: msg });
-        stream.end(msg);
-      });
-      return stream;
-    }
+    if (!bin) return fail("Google Antigravity `agy` CLI was not found. Install agy >= 1.5 and sign in via `agy` in terminal.");
 
     const cwd = cfg.workspaceRoot.trim() || deps.getCurrentCwd() || process.cwd();
     const isOrch = isOrchestratorModel(model.id);
@@ -213,30 +176,14 @@ export function createAgyStreamSimple(deps: StreamDependencies) {
     const turn = new ActiveTurnController(sessionKey, runId, recording, turnAbort);
     deps.runs.setActiveTurn(sessionKey, turn);
 
-    if (options?.signal) {
-      const onOuterAbort = () => turn.cancelAllPending("Aborted by user");
-      if (options.signal.aborted) turn.cancelAllPending("Aborted by user");
-      else options.signal.addEventListener("abort", onOuterAbort, { once: true });
+    turn.watchAbort(options?.signal);
+    if (!turnAbort.signal.aborted) {
+      void executeAgyTurn({ turn, bin, cwd, model, context, options, deps }).catch((err) => {
+        // Setup failures, including MCP startup or staging, must also wake the stream.
+        turn.enqueue({ kind: "turn_done", ok: false, error: err instanceof Error ? err.message : String(err) });
+      });
     }
-
-    void executeAgyTurn({
-      turn,
-      bin,
-      cwd,
-      model,
-      context,
-      options,
-      deps,
-    });
-
-    void pumpActiveTurnToStream({
-      stream,
-      model,
-      options,
-      turn,
-      deps,
-      isContinuation: false,
-    });
+    void pumpActiveTurnToStream({ stream, model, options, turn, deps });
 
     return stream;
   };
@@ -277,6 +224,18 @@ async function executeAgyTurn(params: {
   const env = buildAgyEnv(cfg);
   const binding = deps.sessions.get(turn.sessionKey);
   const currentLeaf = deps.sessions.getCurrentLeaf(turn.sessionKey);
+  // Pi's official subagent can start a worker with --tools read, which removes
+  // even our hidden replay tool. Never emit a call Pi cannot execute.
+  const canMirror = deps.getActiveTools?.().includes(MIRROR_TOOL_NAME) ?? true;
+  const bridge = cfg.mcpBridge ? deps.mcpBridge : undefined;
+  if (context.messages.some((m) => m.role === "system" && (m.toolsAdded || m.toolsRemoved))) {
+    turn.declaredTools = new Set(getCurrentTools(context.messages).map((tool) => tool.name));
+  }
+  if (bridge && !bridge.isRunning()) await bridge.start();
+  if (turn.abortController.signal.aborted) return;
+  bridge?.noteToolsChanged();
+  const exposed = bridge?.getExposedTools(turn.sessionKey) ?? [];
+  const ownBridgeServerName = exposed.length ? bridge?.serverName : undefined;
   const plan = buildPromptPlan({
     messages: context.messages,
     binding,
@@ -284,9 +243,11 @@ async function executeAgyTurn(params: {
     promptMaxBytes: cfg.promptMaxBytes,
     cloakSystemPrompt: cfg.cloakSystemPrompt,
     providerId: cfg.providerId || PROVIDER_ID,
-    systemPrompt: extractSystemPromptText(context),
+    systemPrompt: getCurrentSystemPrompt(context.messages),
+    hostToolInstructions: ownBridgeServerName ? hostToolInstructions(ownBridgeServerName, exposed) : undefined,
   });
 
+  turn.messageWatermark = plan.messageWatermark;
   const isOrch = isOrchestratorModel(model.id);
   const catalogEntry = deps.getCatalog().find((m) => m.id === model.id);
   const effort = isOrch
@@ -309,11 +270,13 @@ async function executeAgyTurn(params: {
     plan.conversationId ?? "",
     isOrch,
   );
-  ledger.beginTurn(isOrch ? model.id : undefined);
+  ledger.beginTurn(isOrch ? model.id : undefined, cfg.nativeSubagents);
+  let successful = false;
 
   const tailUsage: RawUsage = {};
+  turn.conversationId = plan.conversationId;
   let tailer: ConversationActivityTailer | null = plan.conversationId
-    ? new ConversationActivityTailer(plan.conversationId)
+    ? new ConversationActivityTailer(plan.conversationId, undefined, true)
     : null;
 
   const syncTailer = (convId?: string) => {
@@ -351,11 +314,8 @@ async function executeAgyTurn(params: {
   const addDirs = [...cfg.addDirs];
   if (plan.contextTransferDir) addDirs.push(plan.contextTransferDir);
 
-  if (cfg.mcpBridge && deps.mcpBridge && !deps.mcpBridge.isRunning()) {
-    await deps.mcpBridge.start().catch(() => undefined);
-  }
-  const bridgeActive = Boolean(cfg.mcpBridge && deps.mcpBridge?.isRunning());
-  const ownBridgeServerName = bridgeActive ? deps.mcpBridge?.serverName : undefined;
+  let bridgeDir: string | null = null;
+  const ui = cfg.askQuestionBridge ? deps.getUi() : undefined;
 
   const handleAgyEvent = (ev: AgyEvent) => {
     if (ev.kind === "init") {
@@ -394,7 +354,7 @@ async function executeAgyTurn(params: {
     if (ev.kind === "tool_start") {
       const seat = ev.seat ?? (ev.model ? seatForModel(ev.model) : turn.activeSeat);
       const mdl = ev.model ?? (turn.activeModel || model.id);
-      if (!isOwnBridgeMcpCall(ev.name, ownBridgeServerName)) {
+      if (canMirror && !isOwnBridgeMcpCall(ev.name, ownBridgeServerName, ev.args)) {
         turn.recording.noteStart({
           callId: ev.callId,
           name: ev.name,
@@ -436,7 +396,7 @@ async function executeAgyTurn(params: {
         state: ev.status ?? "DONE",
       });
       // Suppress emitting a duplicate `agy_tool` mirror card for our own reverse MCP bridge tools
-      if (isOwnBridgeMcpCall(ev.name, ownBridgeServerName)) {
+      if (!canMirror || isOwnBridgeMcpCall(ev.name, ownBridgeServerName, ev.args)) {
         return;
       }
       const rec = turn.recording.noteFinish({
@@ -481,12 +441,13 @@ async function executeAgyTurn(params: {
       let acquiredProc: ReturnType<typeof deps.acpPool.acquire> | undefined;
       let openedSessionId: string | undefined;
       try {
-        const mcpSrv = bridgeActive ? deps.mcpBridge?.acpMcpServer(turn.sessionKey) : null;
+        const mcpSrv = bridge?.acpMcpServer(turn.sessionKey);
         const proc = deps.acpPool.acquire({
           bin,
           cwd,
           env,
           permissionMode: cfg.permissionMode,
+          formElicitation: Boolean(ui),
           sandbox: cfg.sandbox,
           agent: cfg.agent,
           addDirs,
@@ -502,12 +463,6 @@ async function executeAgyTurn(params: {
         openedSessionId = opened.sessionId;
         syncTailer(opened.sessionId);
 
-        if (cfg.askQuestionBridge) {
-          proc.setPermissionHandler(opened.sessionId, (reqParams) =>
-            promptQuestionViaPiUi(deps.getUi(), reqParams),
-          );
-        }
-
         await proc.applySessionConfig(
           opened.sessionId,
           { mode: cfg.permissionMode, model: model.id, effort },
@@ -522,6 +477,10 @@ async function executeAgyTurn(params: {
           timeoutMs: cfg.timeoutMs,
           longToolIdleMs: cfg.longToolIdleMinutes * 60_000,
           signal: turn.abortController.signal,
+          onElicitation: ui ? (params, signal) => {
+            streamStarted = true;
+            return promptQuestionViaPiUi(ui, params, signal);
+          } : undefined,
           onUpdate: (update) => {
             for (const ev of acpUpdateToEvents(update, acpState)) {
               trackedHandleEvent(ev);
@@ -541,10 +500,10 @@ async function executeAgyTurn(params: {
           usage: finalEv.usage,
         };
       } catch (err) {
-        if (openedSessionId && acquiredProc && !streamStarted) {
+        if (openedSessionId && acquiredProc && !streamStarted && !turn.hasBridgedTool) {
           void acquiredProc.closeSession(openedSessionId);
         }
-        if (turn.abortController.signal.aborted || streamStarted) {
+        if (turn.abortController.signal.aborted || streamStarted || turn.hasBridgedTool) {
           throw err;
         }
         // Pre-stream ACP failure falls back seamlessly to CLI -p
@@ -558,7 +517,7 @@ async function executeAgyTurn(params: {
       if (stagedPaths.length > 0 && !cliAddDirs.includes(mediaDir)) {
         cliAddDirs.push(mediaDir);
       }
-      const bridgeDir = bridgeActive ? deps.mcpBridge?.ensureCliAddDir(stateDir(), turn.sessionKey) : null;
+      bridgeDir = bridge?.ensureCliAddDir(stateDir(), turn.sessionKey) ?? null;
       if (bridgeDir) cliAddDirs.push(bridgeDir);
 
       const promptWithImages =
@@ -587,7 +546,8 @@ async function executeAgyTurn(params: {
         });
 
       let cliRes = await runCliOnce(effort);
-      if (!cliRes.ok && effort !== "" && (cliRes.effortRefused || (cliRes.error && looksLikeEffortRefusal(cliRes.error)))) {
+      const canRetry = !streamStarted && !turn.hasBridgedTool && !turn.abortController.signal.aborted;
+      if (!cliRes.ok && canRetry && effort && (cliRes.effortRefused || looksLikeEffortRefusal(cliRes.error ?? ""))) {
         deps.onEffortRefused(model.id);
         cliRes = await runCliOnce("");
       }
@@ -599,6 +559,7 @@ async function executeAgyTurn(params: {
       };
     }
 
+    if (turn.abortController.signal.aborted) return;
     syncTailer(outcome.conversationId);
     const mergedUsage: RawUsage = {
       ...tailUsage,
@@ -609,15 +570,21 @@ async function executeAgyTurn(params: {
     }
 
     if (outcome.ok && outcome.conversationId) {
-      deps.sessions.set(turn.sessionKey, {
-        conversationId: outcome.conversationId,
-        lastLeafId: currentLeaf,
-        lastMessageCount: plan.messageWatermark + 1,
-        updatedAt: Date.now(),
-      });
+      try {
+        await deps.sessions.set(turn.sessionKey, {
+          conversationId: outcome.conversationId,
+          lastLeafId: currentLeaf,
+          lastMessageCount: turn.messageWatermark + 1,
+          updatedAt: Date.now(),
+        }, turn.abortController.signal);
+      } catch (err) {
+        // The remote turn already completed. A local cache error must not cause Pi to repeat it.
+        if (turn.abortController.signal.aborted) return;
+        deps.getUi()?.notify(`Antigravity 会话绑定保存失败，下一轮可能无法续接。${String(err)}`, "warning");
+      }
     }
 
-    turn.finished = true;
+    successful = outcome.ok;
     turn.finalUsage = mergedUsage;
     turn.enqueue({
       kind: "turn_done",
@@ -626,17 +593,14 @@ async function executeAgyTurn(params: {
       error: outcome.error,
       usage: mergedUsage,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    turn.finished = true;
-    turn.enqueue({
-      kind: "turn_done",
-      ok: false,
-      error: msg,
-    });
   } finally {
+    if (bridgeDir) bridge?.releaseCliAddDir(bridgeDir);
     clearInterval(pollTimer);
-    ledger.settle();
+    // A new request may already have replaced an aborted turn of this session.
+    const active = deps.runs.getActiveTurn(turn.sessionKey);
+    if (!active || active === turn) {
+      ledger.settle(turn.abortController.signal.aborted ? "CANCELED" : successful ? "DONE" : "ERROR");
+    }
   }
 }
 
@@ -646,9 +610,8 @@ async function pumpActiveTurnToStream(params: {
   options?: SimpleStreamOptions;
   turn: ActiveTurnController;
   deps: StreamDependencies;
-  isContinuation: boolean;
 }): Promise<void> {
-  const { stream, model, options, turn, deps, isContinuation } = params;
+  const { stream, model, options, turn, deps } = params;
   const content: (TextContent | ThinkingContent | ToolCall)[] = [];
   let openBlockType: "text" | "thinking" | null = null;
   let openIndex = -1;
@@ -709,6 +672,18 @@ async function pumpActiveTurnToStream(params: {
     }
   };
 
+  const emitToolCall = (tc: ToolCall) => {
+    closeOpenBlock();
+    turn.awaitingToolCallId = tc.id;
+    const contentIndex = content.length;
+    content.push(tc);
+    const message = partial("toolUse");
+    stream.push({ type: "toolcall_start", contentIndex, partial: message });
+    stream.push({ type: "toolcall_end", contentIndex, toolCall: tc, partial: message });
+    stream.push({ type: "done", reason: "toolUse", message });
+    stream.end(message);
+  };
+
   stream.push({ type: "start", partial: partial() });
 
   while (true) {
@@ -720,7 +695,6 @@ async function pumpActiveTurnToStream(params: {
     }
 
     if (ev.kind === "mirror_tool") {
-      closeOpenBlock();
       const tc: ToolCall = {
         type: "toolCall",
         id: `agytc_${turn.runId}_${ev.stepIndex}`,
@@ -734,18 +708,10 @@ async function pumpActiveTurnToStream(params: {
           isOrchestrator: turn.recording.isOrchestrator,
         },
       };
-      const idx = content.length;
-      content.push(tc);
-      stream.push({ type: "toolcall_start", contentIndex: idx, partial: partial("toolUse") });
-      stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: tc, partial: partial("toolUse") });
-      const msg = partial("toolUse");
-      stream.push({ type: "done", reason: "toolUse", message: msg });
-      stream.end(msg);
-      return;
+      return emitToolCall(tc);
     }
 
     if (ev.kind === "bridge_tool") {
-      closeOpenBlock();
       const b = ev.bridgeCall;
       const tc: ToolCall = b.isDirectActive
         ? {
@@ -760,14 +726,7 @@ async function pumpActiveTurnToStream(params: {
             name: BRIDGE_EXEC_TOOL_NAME,
             arguments: { tool: b.piToolName, args: b.rawArgs as JsonObject },
           };
-      const idx = content.length;
-      content.push(tc);
-      stream.push({ type: "toolcall_start", contentIndex: idx, partial: partial("toolUse") });
-      stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: tc, partial: partial("toolUse") });
-      const msg = partial("toolUse");
-      stream.push({ type: "done", reason: "toolUse", message: msg });
-      stream.end(msg);
-      return;
+      return emitToolCall(tc);
     }
 
     if (ev.kind === "turn_abort") {
@@ -783,15 +742,12 @@ async function pumpActiveTurnToStream(params: {
       closeOpenBlock();
       deps.runs.clearActiveTurn(turn.sessionKey, turn);
       if (!ev.ok) {
-        const isAborted = options?.signal?.aborted || /abort/i.test(ev.error ?? "");
+        const isAborted = options?.signal?.aborted || /abort|cancelled|canceled/i.test(ev.error ?? "");
         const stopReason = isAborted ? "aborted" : "error";
         const msg = partial(stopReason, ev.error ?? "Antigravity turn failed", true);
         stream.push({ type: "error", reason: stopReason, error: msg });
         stream.end(msg);
         return;
-      }
-      if (content.length === 0 && !isContinuation) {
-        pushChunk("text", "");
       }
       const msg = partial("stop", undefined, true);
       stream.push({ type: "done", reason: "stop", message: msg });

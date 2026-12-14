@@ -225,8 +225,11 @@ export function parseCliNdjsonLine(line: string, state: CliStreamParserState, se
         );
       })
       .filter(Boolean);
-    let error = pickStr(inner, ["error", "error_message", "errorMessage"]);
-    let ok = status === undefined ? !error : status.toUpperCase() !== "ERROR";
+    let error = pickStr(inner, ["error", "error_message", "errorMessage"]) ?? pickStr(asRecord(inner.error) ?? {}, ["message"]);
+    if (!error && status && /^(?:error|failed|failure|cancelled|canceled|aborted|timeout|timed_out)$/i.test(status)) {
+      error = `Antigravity CLI returned ${status}`;
+    }
+    let ok = !error;
     if (deniedLabels.length > 0 && response.trim() === "" && !error) {
       ok = false;
       error = `Antigravity headless mode denied tool permission (${deniedLabels.join(", ")}). Switch permissionMode to "auto" or "skip" (or configure addDirs) in /agy-console.`;
@@ -281,6 +284,7 @@ export async function runAgyCli(opts: CliRunOptions): Promise<{
   effortRefused?: boolean;
   usage?: RawUsage;
 }> {
+  if (opts.signal?.aborted) return { ok: false, response: "", error: "Request aborted" };
   preemptAgyAutoUpdate();
   const args = buildCliArgs(opts);
   const env = opts.env ?? process.env;
@@ -345,7 +349,15 @@ export async function runAgyCli(opts: CliRunOptions): Promise<{
       return;
     }
     for (const ev of events) {
-      if (ev.kind === "result") finalResult = ev;
+      if (ev.kind === "result") {
+        finalResult = ev;
+        // Some CLI versions send all or the tail of the final answer only in result.
+        if (ev.ok && ev.response.startsWith(parserState.accumulatedText)) {
+          const delta = ev.response.slice(parserState.accumulatedText.length);
+          if (delta) opts.onEvent({ kind: "text_delta", delta });
+          parserState.accumulatedText = ev.response;
+        }
+      }
       opts.onEvent(ev);
     }
   });
@@ -401,8 +413,8 @@ export async function runAgyCli(opts: CliRunOptions): Promise<{
   }
 
   const errMsg = stderr.trim();
-  if (exitCode !== 0) {
-    const msg = errMsg || `agy CLI exited with code ${exitCode}`;
+  if (exitCode !== 0 || !parserState.accumulatedText.trim()) {
+    const msg = errMsg || (exitCode === 0 ? "agy CLI exited without a result or any output" : `agy CLI exited with code ${exitCode}`);
     return {
       ok: false,
       conversationId: parserState.conversationId,

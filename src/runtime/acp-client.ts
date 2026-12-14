@@ -17,7 +17,7 @@ import {
   describePermissionRequest,
   extractCurrentModelId,
   pickPermissionOption,
-  type AcpPermissionOutcome,
+  type AcpFormResult,
   type JsonRpcResponse,
 } from "./acp-protocol.ts";
 
@@ -39,6 +39,7 @@ export interface AcpProcessOptions {
   sandbox?: boolean;
   agent?: string;
   addDirs?: readonly string[];
+  formElicitation?: boolean;
   logDir?: string;
   log?: (msg: string) => void;
 }
@@ -75,6 +76,7 @@ export interface AcpTurnOptions {
   longToolIdleMs?: number;
   signal?: AbortSignal;
   onUpdate: (update: Record<string, unknown>) => void;
+  onElicitation?: (params: Record<string, unknown>, signal: AbortSignal) => Promise<AcpFormResult | undefined>;
 }
 
 export class AcpProcess extends EventEmitter {
@@ -82,11 +84,8 @@ export class AcpProcess extends EventEmitter {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly sessionListeners = new Map<string, Set<(u: Record<string, unknown>) => void>>();
-  private readonly permissionHandlers = new Map<
-    string,
-    (params: Record<string, unknown>) => Promise<AcpPermissionOutcome | null>
-  >();
-  private readonly openSessions = new Set<string>();
+  private readonly forms = new Map<string, (params: Record<string, unknown>) => Promise<AcpFormResult | undefined>>();
+  private readonly openSessions = new Map<string, string>();
   private readonly sessionConfigs = new Map<string, AcpSessionConfigState>();
   private readonly sessionModels = new Map<string, Set<string>>();
   private readonly sessionCurrentModels = new Map<string, string>();
@@ -206,6 +205,7 @@ export class AcpProcess extends EventEmitter {
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
+            ...(this.opts.formElicitation ? { elicitation: { form: {} } } : {}),
           },
           clientInfo: { name: "pi-agy-bridge", version: "0.1.0" },
         },
@@ -350,47 +350,33 @@ export class AcpProcess extends EventEmitter {
     method: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const sid = typeof params.sessionId === "string" ? params.sessionId : "";
+    let response: Record<string, unknown>;
     if (method === "session/request_permission") {
-      const sid = typeof params.sessionId === "string" ? params.sessionId : "";
-      const handler = sid ? this.permissionHandlers.get(sid) : undefined;
-      let outcome: AcpPermissionOutcome | null = null;
-      if (handler) {
-        try {
-          outcome = await handler(params);
-        } catch {
-          outcome = null;
-        }
+      // A permission option just authorizes execution. In particular, the actual
+      // ask_user tool still has to run in Pi, and owns the dialog and its answer.
+      const desc = describePermissionRequest(params);
+      this.opts.log?.(`[acp] resolving permission for ${desc.toolName} (${this.opts.permissionMode})`);
+      response = { result: { outcome: pickPermissionOption(params, this.opts.permissionMode) } };
+    } else if (method === "elicitation/create" && this.opts.formElicitation) {
+      const handler = this.forms.get(sid);
+      if ((params.mode ?? "form") !== "form") {
+        response = { error: { code: -32602, message: "Only form elicitation is supported" } };
+      } else if (!handler) {
+        response = { result: { action: "cancel" } };
+      } else {
+        const result = await handler(params).catch(() => ({ action: "cancel" }));
+        // Malformed/unsupported schemas are protocol errors, never a user refusal.
+        response = result ? { result } : { error: { code: -32602, message: "Unsupported ACP form schema" } };
       }
-      if (!outcome) {
-        const desc = describePermissionRequest(params);
-        this.opts.log?.(`[acp] auto-resolving permission for ${desc.toolName} (${this.opts.permissionMode})`);
-        outcome = pickPermissionOption(params, this.opts.permissionMode);
-      }
-      try {
-        this.writeJsonRpc({ jsonrpc: "2.0", id, result: { outcome } });
-      } catch {
-        // ignore if process exited
-      }
-      return;
+    } else {
+      response = { error: { code: -32601, message: `Unsupported client RPC method: ${method}` } };
     }
-
     try {
-      this.writeJsonRpc({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Unsupported client RPC method: ${method}` },
-      });
+      this.writeJsonRpc({ jsonrpc: "2.0", id, ...response });
     } catch {
-      // ignore
+      // The process may already have exited while a dialog was open.
     }
-  }
-
-  setPermissionHandler(
-    sessionId: string,
-    handler: ((params: Record<string, unknown>) => Promise<AcpPermissionOutcome | null>) | undefined,
-  ): void {
-    if (!handler) this.permissionHandlers.delete(sessionId);
-    else this.permissionHandlers.set(sessionId, handler);
   }
 
   subscribeSession(sessionId: string, listener: (u: Record<string, unknown>) => void): () => void {
@@ -482,9 +468,14 @@ export class AcpProcess extends EventEmitter {
   }): Promise<{ sessionId: string; status: "cached" | "resumed" | "loaded" | "created"; resumeFailed: boolean }> {
     await this.ensureInitialized(opts.signal);
     const reqId = opts.requestedSessionId?.trim();
+    const servers = JSON.stringify(opts.mcpServers ?? []);
     if (reqId && this.openSessions.has(reqId)) {
-      this.lastUsedAt = Date.now();
-      return { sessionId: reqId, status: "cached", resumeFailed: false };
+      if (this.openSessions.get(reqId) === servers) {
+        this.lastUsedAt = Date.now();
+        return { sessionId: reqId, status: "cached", resumeFailed: false };
+      }
+      // ACP attaches MCP servers at session creation/resume, not per prompt.
+      await this.closeSession(reqId);
     }
 
     const baseParams: Record<string, unknown> = {
@@ -497,7 +488,7 @@ export class AcpProcess extends EventEmitter {
     if (reqId) {
       const restored = await this.tryRestoreSession(reqId, baseParams, opts.signal);
       if (restored) {
-        this.openSessions.add(restored.sessionId);
+        this.openSessions.set(restored.sessionId, servers);
         this.lastUsedAt = Date.now();
         return { ...restored, resumeFailed: false };
       }
@@ -508,7 +499,7 @@ export class AcpProcess extends EventEmitter {
     const sid = typeof created.sessionId === "string" && created.sessionId.trim() !== "" ? created.sessionId.trim() : "";
     if (!sid) throw new Error("ACP session/new returned empty sessionId");
     this.rememberModels(sid, created);
-    this.openSessions.add(sid);
+    this.openSessions.set(sid, servers);
     this.lastUsedAt = Date.now();
     return { sessionId: sid, status: "created", resumeFailed };
   }
@@ -677,7 +668,7 @@ export class AcpProcess extends EventEmitter {
       const forked = typeof r.sessionId === "string" && r.sessionId.trim() !== "" ? r.sessionId.trim() : "";
       if (!forked) return null;
       this.rememberModels(forked, r);
-      this.openSessions.add(forked);
+      this.openSessions.set(forked, JSON.stringify(opts.mcpServers ?? []));
       return forked;
     } catch {
       return null;
@@ -697,6 +688,8 @@ export class AcpProcess extends EventEmitter {
 
   private runTurn(opts: AcpTurnOptions): Promise<Record<string, unknown>> {
     const activeTools = new Set<string>();
+    const promptLifetime = new AbortController();
+    let waitingForInput = false;
     let idleTimer: NodeJS.Timeout | null = null;
     let settled = false;
     let rejectPrompt: ((err: Error) => void) | null = null;
@@ -718,13 +711,29 @@ export class AcpProcess extends EventEmitter {
 
     const armIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      const ms = activeTools.size > 0 ? (opts.longToolIdleMs ?? opts.timeoutMs) : opts.timeoutMs;
+      const ms = waitingForInput || activeTools.size > 0 ? (opts.longToolIdleMs ?? opts.timeoutMs) : opts.timeoutMs;
       if (ms <= 0) return;
       idleTimer = setTimeout(() => {
         failWith(new Error(`ACP session/prompt idle timed out after ${ms}ms`));
       }, ms);
       idleTimer.unref?.();
     };
+
+    if (opts.onElicitation) {
+      const show = opts.onElicitation;
+      this.forms.set(opts.sessionId, async (params) => {
+        if (settled || waitingForInput) return { action: "cancel" };
+        waitingForInput = true;
+        armIdle();
+        try {
+          const result = await show(params, promptLifetime.signal);
+          return settled ? { action: "cancel" } : result;
+        } finally {
+          waitingForInput = false;
+          if (!settled) armIdle();
+        }
+      });
+    }
 
     const unsub = this.subscribeSession(opts.sessionId, (update) => {
       const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
@@ -758,8 +767,9 @@ export class AcpProcess extends EventEmitter {
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       rejectPrompt = reject;
+      if (opts.signal?.aborted) return onAbort();
       armIdle();
-      this.request("session/prompt", { sessionId: opts.sessionId, prompt: promptBlocks }, 0).then(
+      this.request("session/prompt", { sessionId: opts.sessionId, prompt: promptBlocks }, 0, promptLifetime.signal).then(
         (res) => {
           if (settled) return;
           settled = true;
@@ -775,6 +785,8 @@ export class AcpProcess extends EventEmitter {
       );
     }).finally(() => {
       clearTimers();
+      this.forms.delete(opts.sessionId);
+      promptLifetime.abort();
       opts.signal?.removeEventListener("abort", onAbort);
       unsub();
     });
@@ -786,7 +798,7 @@ export class AcpProcess extends EventEmitter {
     this.sessionModels.delete(sessionId);
     this.sessionCurrentModels.delete(sessionId);
     this.sessionListeners.delete(sessionId);
-    this.permissionHandlers.delete(sessionId);
+    this.forms.delete(sessionId);
     if (!this.isAlive()) return;
     await this.request("session/close", { sessionId }, 8_000).catch(() => undefined);
   }

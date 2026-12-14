@@ -121,10 +121,12 @@ describe("Browser ConsoleServer HTTP & SSE endpoints", () => {
       const firstText = new TextDecoder().decode(firstChunk.value);
       assert.ok(firstText.includes("event: orchestration"));
 
+      orchestration.attach("other-session", "other", false).noteTitle("Unrelated session");
       ledger.noteTitle("Console SSE Check");
       const secondChunk = await reader.read();
       const secondText = new TextDecoder().decode(secondChunk.value);
       assert.ok(secondText.includes("Console SSE Check"));
+      assert.ok(!secondText.includes("Unrelated session"));
       await reader.cancel();
       sseAbort.abort();
 

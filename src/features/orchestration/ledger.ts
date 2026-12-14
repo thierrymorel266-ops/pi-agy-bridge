@@ -113,6 +113,7 @@ export class OrchestrationLedger {
   private mode?: string;
   private title?: string;
   private context: { used?: number; size?: number; seat?: SeatRole; at: number } = { at: 0 };
+  private trackSubagents = true;
   private readonly subagents = new Map<string, OrchestrationSubagent>();
   private readonly background = new Map<string, OrchestrationBackground>();
   private seqCounter = 0;
@@ -135,7 +136,9 @@ export class OrchestrationLedger {
     this.onChange(this.snapshot());
   }
 
-  beginTurn(orchestratorModel?: string): void {
+  beginTurn(orchestratorModel?: string, trackSubagents = true): void {
+    this.trackSubagents = trackSubagents;
+    if (!trackSubagents) this.subagents.clear();
     this.live = true;
     this.isOrchestrator = Boolean(orchestratorModel);
     if (orchestratorModel) this.orchestratorModel = orchestratorModel;
@@ -148,14 +151,20 @@ export class OrchestrationLedger {
     this.emit();
   }
 
-  settle(): void {
+  settle(state: "DONE" | "ERROR" | "CANCELED" = "DONE"): void {
     if (!this.live) return;
     this.live = false;
     for (const step of this.openByCallId.values()) {
-      step.state = "DONE";
+      step.state = state;
       step.endedAt = Date.now();
     }
     this.openByCallId.clear();
+    for (const agent of this.subagents.values()) {
+      if (!agent.running) continue;
+      agent.running = false;
+      agent.lastAction = state.toLowerCase();
+      agent.lastAt = Date.now();
+    }
     this.emit();
   }
 
@@ -222,9 +231,10 @@ export class OrchestrationLedger {
       const p = unwrapped.input.plan ?? unwrapped.input.Plan ?? unwrapped.input.text;
       if (typeof p === "string" && p.trim()) this.notePlan(p);
     }
-    if (effTool === "invoke_subagent") {
-      const role = typeof unwrapped.input.Role === "string" ? unwrapped.input.Role : "subagent";
-      const typeName = typeof unwrapped.input.TypeName === "string" ? unwrapped.input.TypeName : "agent";
+    if (this.trackSubagents && effTool === "invoke_subagent") {
+      const prior = this.subagents.get(input.callId);
+      const role = typeof unwrapped.input.Role === "string" ? unwrapped.input.Role : prior?.role ?? "subagent";
+      const typeName = typeof unwrapped.input.TypeName === "string" ? unwrapped.input.TypeName : prior?.typeName ?? "agent";
       const id = input.callId;
       this.subagents.set(id, {
         conversationId: id,
@@ -232,7 +242,7 @@ export class OrchestrationLedger {
         typeName,
         running: state === "ACTIVE",
         lastAction: state === "ACTIVE" ? "running" : state.toLowerCase(),
-        startedAt: this.subagents.get(id)?.startedAt ?? Date.now(),
+        startedAt: prior?.startedAt ?? Date.now(),
         lastAt: Date.now(),
       });
     }

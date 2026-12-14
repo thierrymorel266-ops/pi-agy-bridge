@@ -8,7 +8,7 @@ const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const URL_BASE = process.env.PI_AGY_MCP_URL || "";
 const TOKEN = process.env.PI_AGY_MCP_TOKEN || "";
 const ROUTE = process.env.PI_AGY_MCP_ROUTE || "";
-const SESSION = process.env.PI_AGY_MCP_SESSION || "";
+const calls = new Map();
 const PROTOCOL = "2024-11-05";
 
 function postJson(path, body, signal, timeoutMs = 600_000) {
@@ -29,8 +29,6 @@ function postJson(path, body, signal, timeoutMs = 600_000) {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(payload),
           Authorization: `Bearer ${TOKEN}`,
-          ...(SESSION ? { "X-Pi-Session": SESSION } : {}),
-          ...(ROUTE ? { "X-Pi-Route": ROUTE } : {}),
         },
         ...(timeoutMs > 0 ? { timeout: timeoutMs } : {}),
         ...(signal ? { signal } : {}),
@@ -80,7 +78,7 @@ const watchAbort = new AbortController();
 let lastToolsJson = "";
 
 async function fetchTools(signal) {
-  const res = await postJson("/tools", {}, signal, 15_000);
+  const res = await postJson(`/tools?route=${encodeURIComponent(ROUTE)}`, {}, signal, 15_000);
   if (res.status !== 200 || !res.body || !Array.isArray(res.body.tools)) {
     throw new Error(`bridge /tools failed: HTTP ${res.status}`);
   }
@@ -140,6 +138,7 @@ async function handle(id, method, params) {
     }
     return;
   }
+  if (method === "notifications/cancelled") calls.get(params?.requestId)?.abort();
   if (method.startsWith("notifications/")) return;
   if (method === "ping") {
     send({ jsonrpc: "2.0", id, result: {} });
@@ -155,8 +154,10 @@ async function handle(id, method, params) {
   if (method === "tools/call") {
     const name = params && typeof params.name === "string" ? params.name : "";
     const args = params && params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    const controller = new AbortController();
+    calls.set(id, controller);
     try {
-      const res = await postJson("/call", { name, arguments: args, route: ROUTE }, undefined, 0);
+      const res = await postJson("/call", { name, arguments: args, route: ROUTE }, controller.signal, 0);
       if (res.status !== 200 || !res.body || res.body.ok !== true) {
         const errText =
           (res.body && typeof res.body.error === "string" && res.body.error) ||
@@ -178,6 +179,7 @@ async function handle(id, method, params) {
         result: { content, ...(res.body.isError ? { isError: true } : {}) },
       });
     } catch (err) {
+      if (controller.signal.aborted) return;
       send({
         jsonrpc: "2.0",
         id,
@@ -186,6 +188,8 @@ async function handle(id, method, params) {
           isError: true,
         },
       });
+    } finally {
+      calls.delete(id);
     }
     return;
   }
@@ -215,4 +219,7 @@ rl.on("line", (line) => {
     }
   });
 });
-rl.on("close", () => watchAbort.abort());
+rl.on("close", () => {
+  watchAbort.abort();
+  for (const controller of calls.values()) controller.abort();
+});

@@ -95,6 +95,11 @@ describe("OrchestrationHub ledger & 1-line summary widget", () => {
 
     ledger.settle();
     assert.equal(hub.snapshot("sess-orch")?.live, false);
+    assert.equal(hub.snapshot("sess-orch")?.subagents[0]?.running, false);
+    ledger.beginTurn("gemini-pro-orchestrator-neon", false);
+    ledger.noteToolStep({ callId: "tc-off", tool: "invoke_subagent", args: { Role: "Scout" } });
+    assert.equal(hub.snapshot("sess-orch")?.subagents.length, 0);
+    ledger.settle();
     assert.ok(events.length > 0);
     unsub();
   });
@@ -131,6 +136,14 @@ describe("OrchestrationHub ledger & 1-line summary widget", () => {
       const second = tailer.poll();
       assert.equal(second.responses.length, 0);
       assert.equal(second.backgroundLogs.length, 0);
+
+      // A resumed turn must not replay every earlier seat and task line.
+      const resumed = new ConversationActivityTailer(convId, root, true);
+      writeFileSync(join(tasksDir, "build.log"), "step 3 ok\n", { flag: "a" });
+      writeFileSync(join(tasksDir, "new.log"), "fresh\n");
+      const delta = resumed.poll();
+      assert.deepEqual(delta.responses, []);
+      assert.deepEqual(delta.backgroundLogs.flatMap((b) => b.lines).sort(), ["fresh", "step 3 ok"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

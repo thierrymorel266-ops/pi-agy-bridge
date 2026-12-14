@@ -7,7 +7,10 @@ import {
   createAcpStreamState,
   pickPermissionOption,
 } from "../src/runtime/acp-protocol.ts";
-import { createCliParserState, parseCliNdjsonLine } from "../src/runtime/cli-runner.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createCliParserState, parseCliNdjsonLine, runAgyCli } from "../src/runtime/cli-runner.ts";
 import { parseAgyUsageOutput } from "../src/runtime/usage.ts";
 
 describe("ACP protocol conversion", () => {
@@ -85,6 +88,25 @@ describe("ACP protocol conversion", () => {
     assert.equal(finalEv.usage?.cache_read_tokens, 200);
   });
 
+  it("reconnects cached sessions only when the attached MCP servers change", async () => {
+    const proc = new AcpProcess({ bin: "agy", cwd: "/tmp", permissionMode: "plan" });
+    const methods: string[] = [];
+    proc.ensureInitialized = async () => ({});
+    proc.isAlive = () => true;
+    proc.request = async (method) => {
+      methods.push(method);
+      return { sessionId: "cached" };
+    };
+    const options = { cwd: "/tmp", requestedSessionId: "cached" };
+    const mcpServers = [{ name: "pi-bridge", command: "node", args: [], env: [] }];
+    await proc.openSession({ cwd: "/tmp" });
+    assert.equal((await proc.openSession(options)).status, "cached");
+    assert.equal((await proc.openSession({ ...options, mcpServers })).status, "resumed");
+    assert.equal((await proc.openSession({ ...options, mcpServers })).status, "cached");
+    assert.equal((await proc.openSession(options)).status, "resumed");
+    assert.deepEqual(methods, ["session/new", "session/close", "session/resume", "session/close", "session/resume"]);
+  });
+
   it("maps permission options based on PermissionMode", () => {
     const params = {
       options: [
@@ -129,6 +151,51 @@ describe("CLI NDJSON stream parser & agy usage parser", () => {
       assert.equal(eDone[0].response, "Hello world");
       assert.equal(eDone[0].conversationId, "c-9");
     }
+  });
+
+  it("streams a CLI final response once even when the last chunk exists only in result", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agy-result-"));
+    try {
+      const bin = join(dir, "fixture.mjs");
+      for (const start of ["", "part", "partial"]) {
+        const lines = [
+          { event: "step_update", step_update: { step_index: 1, text: start } },
+          { event: "result", result: { status: "SUCCESS", response: "partial" } },
+        ];
+        writeFileSync(bin, lines.map((line) => `console.log(${JSON.stringify(JSON.stringify(line))})`).join("\n"));
+        let text = "";
+        const result = await runAgyCli({ bin, cwd: dir, prompt: "test", mode: "plan", timeoutMs: 5000,
+          onEvent: (ev) => { if (ev.kind === "text_delta") text += ev.delta; },
+        });
+        assert.equal(result.ok, true);
+        assert.equal(text, "partial");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a silent CLI exit instead of a successful empty answer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agy-empty-"));
+    try {
+      const bin = join(dir, "empty.mjs");
+      writeFileSync(bin, "process.exitCode = 0;");
+      const result = await runAgyCli({ bin, cwd: dir, prompt: "test", mode: "plan", timeoutMs: 5000, onEvent() {} });
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /no output|without a result/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never reports a failed or cancelled CLI result as a successful turn", () => {
+    for (const status of ["FAILED", "FAILURE", "CANCELLED", "CANCELED", "TIMEOUT", "ABORTED"]) {
+      const line = JSON.stringify({ event: "result", result: { status, response: "partial" } });
+      const [ev] = parseCliNdjsonLine(line, createCliParserState(), 1);
+      assert.ok(ev?.kind === "result" && !ev.ok && ev.error, status);
+    }
+    const [ev] = parseCliNdjsonLine('{"type":"result","status":"SUCCESS","error":"broken"}', createCliParserState(), 1);
+    assert.ok(ev?.kind === "result" && !ev.ok);
   });
 
   it("parses agy usage table lines", () => {

@@ -21,7 +21,7 @@ Single-account Google Antigravity (`agy` CLI / ACP) bridge extension package for
    - 普通模型零占用；激活 Orchestrator 时，在编辑器上方渲染 1 行紧致摘要（席位、Steps、Todo、Subagent、上下文占比）。
    - 运行 `/agy orch`（或自选配置快捷键后按键）打开可滚动只读详情浮层；Web 控制台 **编排** Tab 提供同一会话的 SSE 实时视图。
 5. **零补丁反向 MCP 桥（按需开启、惰性启动、`host-only` 防重）**
-   - 开启后仅在切入 Antigravity 模型回合时惰性启动；默认 `mcpBridgeScope: "host-only"` 自动过滤 Pi 与 `agy` 重叠的内置工具（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`）以及内部桥接工具，只按你的勾选把第三方扩展工具通过 Pi 原生 `ctx.executeTool()` 暴露给 `agy`。
+   - 开启后仅在切入 Antigravity 模型回合时惰性启动。默认 `mcpBridgeScope: "host-only"` 过滤 Pi 与 `agy` 重叠的内置工具（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`）以及内部桥接工具。已激活的工具由 Pi 直接执行，保留扩展自己的权限检查、交互界面和结果。只有可嵌套调用的未激活工具才通过 `ctx.executeTool()` 转发。
    - 内置 `mcpSchemaDoctor` 自动修复缺少 `items` 的数组 Schema。
 6. **可选搭档扩展：[`pi-fold-kit`](https://github.com/thierrymorel266-ops/pi-fold-kit)**
    - 未安装时使用内置独立兜底渲染，开箱即用；同时安装 `pi-fold-kit` 时，自动通过 `Symbol.for("pi-fold-kit.api.v1")`（加载顺序无关）把 `agy_tool` 按实际调用工具动态分类并展示 split/unified diff。
@@ -82,6 +82,37 @@ pi install git:github.com/thierrymorel266-ops/pi-fold-kit
 
 ---
 
+## 在 Pi 中提问和派发子任务 / Questions and delegation
+
+建议使用 `/agy transport acp`。以下两种提问方式可以同时启用。
+
+- **Antigravity 原生提问**由 `askQuestionBridge` 控制，默认开启。交互模式下，Pi 会按 ACP 表单显示问题，支持单选、多选、文本、数字和布尔值。提交前可核对、修改或拒绝。取消不会发送已填的部分答案。此功能无需另装提问扩展，也无需开启反向 MCP。
+- **Pi 的 `ask_user` 扩展**使用反向 MCP。先在 Pi 中加载并激活提供该工具的扩展，再到 `/agy-console runtime` 开启反向 MCP，勾选 `ask_user`。扩展负责展示问题，模型收到扩展返回的文本和错误状态。桥接层依据当前工具声明适配常见的字符串选项、`title` / `label` 和多选字段，不注册同名工具。工具权限仍按当前模式处理。
+
+**Pi 的 `subagent`** 随 Pi 1.8 和 1.9 的 `examples/extensions/subagent` 示例提供。需要先按该示例的说明加载扩展并配置可用的代理，再启用反向 MCP 并勾选 `subagent`。每次调用选择一种模式，调度、项目代理确认和取消均由 Pi 扩展负责。
+
+| 模式 | 调用参数示例 |
+|---|---|
+| 单任务 | `{"agent":"scout","task":"定位测试入口"}` |
+| 并行 | `{"tasks":[{"agent":"scout","task":"检查配置"},{"agent":"reviewer","task":"检查测试"}]}` |
+| 串行 | `{"chain":[{"agent":"scout","task":"定位入口"},{"agent":"planner","task":"根据 {previous} 制订计划"}]}` |
+
+示例中的代理名需要在本地可用。若另一个扩展也注册了 `subagent`，请只加载你打算使用的实现。其他调度器沿用通用工具转发，桥接层不转换它们的后台任务、等待或恢复协议。`nativeSubagents` 只控制编排面板对 `agy` 原生子代理的记录。
+
+若只需这两个 Pi 工具，可以合并以下配置。`mcpToolAllowlist` 为空时，所有符合当前作用域且未禁用的可用工具都可被转发。
+
+```json
+{
+  "transport": "acp",
+  "mcpBridge": true,
+  "mcpToolAllowlist": ["ask_user", "subagent"]
+}
+```
+
+用 `/agy mcp` 检查 Pi 端允许转发的工具。`agy -p` 没有 ACP 表单通道，CLI 能否调用 Pi 工具取决于它是否加载附加目录中的 MCP 配置。若使用 CLI 或从 ACP 回退后看不到工具，请检查实际传输方式及 `agy` 是否加载了桥接服务器。插件不会改写全局 MCP 配置。
+
+---
+
 ## 常用命令 / Commands
 
 - `/model antigravity/<model-id>` — 选择 Antigravity 模型（`Shift+Tab` 切换普通模型思考级别）
@@ -119,5 +150,7 @@ npm run check   # TypeScript strict 类型检查
 npm test        # Node 内置 test runner 单元与集成测试
 npm run verify  # check + test
 ```
+
+集成测试默认使用项目依赖中的 Pi、随包的 `subagent` 示例和仓库内的 `ask_user` 测试扩展。测试在临时目录中运行，使用模拟的 `agy`，无需登录或个人配置。若需额外验证兼容性，可设置 `PI_HOST_PI_CLI` 指向另一份 Pi 的 JavaScript 启动入口，或设置 `PI_HOST_ASK_USER` 指向实现 `question` 和 `questions` 的可信扩展入口，再运行 `npm test`。
 
 License: [MIT](./LICENSE)
