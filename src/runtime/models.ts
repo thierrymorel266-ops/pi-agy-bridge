@@ -61,10 +61,7 @@ export async function fetchAgyModels(
   return parsed;
 }
 
-export async function loadInitialModels(
-  bin: string | null,
-  env?: NodeJS.ProcessEnv,
-): Promise<{ models: CatalogModel[]; fromCache: boolean; stale: boolean }> {
+export function loadInitialModels(): { models: CatalogModel[]; fromCache: boolean; stale: boolean } {
   const cached = readModelsCache();
   if (cached) {
     return {
@@ -73,14 +70,7 @@ export async function loadInitialModels(
       stale: !isModelsCacheFresh(cached),
     };
   }
-  if (bin) {
-    try {
-      const fresh = await fetchAgyModels(bin, env);
-      return { models: fresh, fromCache: false, stale: false };
-    } catch {
-      // fall through to built-in lineup
-    }
-  }
+  // A cache miss uses the same background refresh as an expired cache.
   return { models: [...DEFAULT_FALLBACK_MODELS], fromCache: false, stale: true };
 }
 

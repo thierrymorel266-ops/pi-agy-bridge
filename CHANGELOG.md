@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.5] - 2026-12-24
+
+- Stop waiting for `agy models` during Pi startup and cache-only refreshes. Start with cached or built-in models and refresh missing or stale catalogs in the background.
+
 ## [0.1.4] - 2026-12-14
 
 - Move the npm package to `@thierrymorel266/pi-agy-bridge`. The GitHub installation source and runtime behavior are unchanged.

@@ -41,8 +41,7 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
   const configStore = new ConfigStore();
   const initialCfg = configStore.get();
   const providerId = initialCfg.providerId || PROVIDER_ID;
-  const bin = findAgyBinary(initialCfg.agyBin);
-  const initialLoaded = await loadInitialModels(bin, buildAgyEnv(initialCfg));
+  const initialLoaded = loadInitialModels();
   let catalog: CatalogModel[] = initialLoaded.models;
   let effortUnsupported = readEffortUnsupported();
 
@@ -91,9 +90,10 @@ export default async function piAgyLinkExtension(pi: ExtensionAPI): Promise<void
         getUi: () => currentCtx?.hasUI ? currentCtx.ui : undefined,
         mcpBridge,
       }) as unknown as import("@earendil-works/pi-coding-agent").ProviderConfig["streamSimple"],
-      refreshModels: async ({ signal }) => {
+      refreshModels: async ({ allowNetwork, signal }) => {
         const curCfg = configStore.get();
-        const curBin = findAgyBinary(curCfg.agyBin);
+        // Pi awaits the cache-only refresh phase during startup.
+        const curBin = allowNetwork && findAgyBinary(curCfg.agyBin);
         if (!curBin) return projectCatalogToPiModels(catalog, curCfg, effortUnsupported);
         try {
           catalog = await fetchAgyModels(curBin, buildAgyEnv(curCfg), signal);
